@@ -25,6 +25,7 @@ services:
       - phpstan.parser.richParserNodeVisitor
 rules:
   - WP_CLI\Tests\PHPStan\WPCliAddHookCallbackRule
+  - WP_CLI\Tests\PHPStan\TestCaseParentRule
 
 parameters:
   dynamicConstantNames:

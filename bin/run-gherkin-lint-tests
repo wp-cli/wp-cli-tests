@@ -1,5 +1,13 @@
 #!/bin/sh
 
+# AI coding agents pay for every byte of a report they read back, so they get
+# the compact, uncolored one by default. Setting NO_COLOR or WP_CLI_TEST_QUIET
+# to an empty string keeps the full report.
+if [ -n "${AI_AGENT}${CLAUDECODE}${CODEX_SANDBOX}${CURSOR_AGENT}${GEMINI_CLI}" ]; then
+	[ -n "${NO_COLOR+set}" ] || export NO_COLOR=1
+	[ -n "${WP_CLI_TEST_QUIET+set}" ] || export WP_CLI_TEST_QUIET=1
+fi
+
 # Run the Gherkin linter only if there are feature files to lint.
 if [ ! -d "features" ]
 then
