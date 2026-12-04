@@ -18,6 +18,9 @@ default | Then /^(STDOUT|STDERR) should( strictly)? (be|contain|not contain):$/
 default | Then /^(STDOUT|STDERR) should be empty$/
 default | Then the HTTP status code should be :code
 default | Then /^STDOUT should be JSON containing:$/
+default | Given I have (some) apples
+default | Given ~^a widget named (\w+)$~i
+default | Then {^the cache should( not)? be warm$}
 LISTING;
 
 	/**
@@ -28,7 +31,7 @@ LISTING;
 	}
 
 	public function test_parses_every_definition(): void {
-		$this->assertCount( 9, $this->definitions() );
+		$this->assertCount( 12, $this->definitions() );
 		$this->assertSame( 'Given an empty directory', $this->definitions()[0]['label'] );
 	}
 
@@ -46,6 +49,11 @@ LISTING;
 			'turnip placeholder'      => [ 'Then the HTTP status code should be 200' ],
 			'but keyword'             => [ 'But STDERR should be empty' ],
 			'star keyword'            => [ '* STDOUT should strictly contain:' ],
+			'turnip other case'       => [ 'Given An Empty Directory' ],
+			'optional word left out'  => [ 'Given I have apples' ],
+			'optional word written'   => [ 'Given I have some apples' ],
+			'tilde regex'             => [ 'Given A widget named foo' ],
+			'brace regex'             => [ 'Then the cache should not be warm' ],
 		];
 	}
 
@@ -101,5 +109,54 @@ LISTING;
 	#[DataProvider( 'data_suggestions' )] // phpcs:ignore PHPCompatibility.Attributes.NewAttributes.PHPUnitAttributeFound
 	public function test_suggests_the_closest_definition_first( string $step, string $expected ): void {
 		$this->assertSame( $expected, StepChecker::suggest( $step, $this->definitions() )[0] );
+	}
+
+	public function test_doc_strings_may_carry_a_content_type(): void {
+		$feature = implode(
+			"\n",
+			[
+				'Feature: X',
+				'  Scenario: Y',
+				'    Given a wp-cli.yml file:',
+				'      ```yaml',
+				'      Then this line is not a step',
+				'      ```',
+				'    And the exit code should be 0',
+			]
+		);
+
+		$this->assertSame( [ 7 => 'And the exit code should be 0' ], StepChecker::find_undefined_steps( $feature, $this->definitions() ) );
+	}
+
+	public function test_selected_lines_check_only_their_scenarios_and_the_background(): void {
+		$feature = implode(
+			"\n",
+			[
+				'Feature: X',            // 1
+				'  Background:',         // 2
+				'    Given no such step', // 3
+				'',                      // 4
+				'  Scenario: Selected',  // 5
+				'    Given another missing step', // 6
+				'',                      // 7
+				'  @tag',                // 8
+				'  Scenario: Not selected', // 9
+				'    Given a third missing step', // 10
+			]
+		);
+
+		$this->assertSame( [ 3, 6, 10 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions() ) ) );
+		$this->assertSame( [ 3, 6 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), [ [ 5, 5 ] ] ) ) );
+		$this->assertSame( [ 3, 10 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), [ [ 9, PHP_INT_MAX ] ] ) ) );
+	}
+
+	public function test_option_values_are_not_paths_and_the_configuration_is_kept(): void {
+		$this->assertSame(
+			[
+				'paths'  => [ 'features/a.feature:10' ],
+				'config' => [ '--profile', 'ci', '-cbehat.yml' ],
+			],
+			StepChecker::split_args( [ '--tags', '@smoke', '--profile', 'ci', '-cbehat.yml', '--format=progress', 'features/a.feature:10' ] )
+		);
 	}
 }

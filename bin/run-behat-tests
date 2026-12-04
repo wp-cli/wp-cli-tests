@@ -331,7 +331,7 @@ BEHAT_TAGS=$(php "$WP_CLI_TESTS_ROOT"/utils/behat-tags.php)
 CHECK_STEPS=1
 for arg in "$@"; do
 	case "$arg" in
-		-d*|--definitions|--definitions=*|--rerun|--init|-h|--help|--story-syntax) CHECK_STEPS="";;
+		-d*|--definitions|--definitions=*|--rerun|--rerun-only|--init|-h|--help|--story-syntax) CHECK_STEPS="";;
 	esac
 done
 if [ -n "${CHECK_STEPS}" ] && ! php "$WP_CLI_TESTS_ROOT"/utils/check-feature-steps.php "$@"; then
