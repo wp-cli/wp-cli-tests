@@ -190,6 +190,39 @@ LISTING;
 		$this->assertSame( [], StepChecker::find_undefined_steps( $feature, $this->definitions(), [ [ 6, 6 ] ] ) );
 	}
 
+	public function test_a_rule_background_applies_only_to_the_scenarios_of_its_rule(): void {
+		if ( ! class_exists( 'Behat\\Gherkin\\GherkinCompatibilityMode' ) ) {
+			$this->markTestSkipped( 'This version of behat/gherkin cannot parse rules.' );
+		}
+
+		$feature = implode(
+			"\n",
+			[
+				'Feature: X',
+				'',
+				'  Rule: First',
+				'    Background:',
+				'      Given a step that does not exist yet',
+				'',
+				'    Scenario: In the first rule',
+				'      Given I have apples',
+				'',
+				'  Rule: Second',
+				'    Scenario: In the second rule',
+				'      Given another missing step',
+			]
+		);
+
+		$expected = [
+			5  => 'Given a step that does not exist yet',
+			12 => 'Given another missing step',
+		];
+		$this->assertSame( $expected, StepChecker::find_undefined_steps( $feature, $this->definitions() ) );
+		$this->assertSame( [ 12 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), [ [ 11, 11 ] ] ) ) );
+		$this->assertSame( [ 12 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), null, [], [ 'second' ] ) ) );
+		$this->assertSame( [ 5 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), [ [ 7, 7 ] ] ) ) );
+	}
+
 	public function test_option_values_are_not_paths_and_the_configuration_is_kept(): void {
 		$this->assertSame(
 			[

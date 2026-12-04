@@ -210,14 +210,8 @@ final class StepChecker {
 	 * @return array<int, string> Undefined steps, with their keyword, keyed by line number.
 	 */
 	public static function find_undefined_steps( $contents, array $definitions, $lines = null, array $tags = [], array $names = [] ) {
-		try {
-			$feature = self::parser()->parse( $contents );
-		} catch ( \Exception $exception ) {
-			// Behat reports a feature file it cannot parse itself.
-			return [];
-		}
-
-		if ( ! $feature instanceof FeatureNode ) {
+		$feature = self::parse( $contents );
+		if ( null === $feature ) {
 			return [];
 		}
 
@@ -239,12 +233,22 @@ final class StepChecker {
 			$filter     = $range[0] === $range[1] ? new LineFilter( $range[0] ) : new LineRangeFilter( $range[0], PHP_INT_MAX === $range[1] ? '*' : $range[1] );
 			$selected[] = $filter->filterFeature( $feature );
 		}
+		// The background of a rule only applies to the scenarios of that rule.
+		$backgrounds = [];
 		foreach ( $selected as $filtered ) {
 			// Newer versions of behat/gherkin deprecate getScenarios() for this.
 			$children = is_callable( [ $filtered, 'getExecutableChildren' ] ) ? $filtered->getExecutableChildren() : call_user_func( [ $filtered, 'getScenarios' ] );
-			foreach ( $children as $scenario ) {
-				if ( $scenario instanceof ScenarioInterface ) {
-					$scenarios[ $scenario->getLine() ] = $scenario;
+			foreach ( $children as $child ) {
+				if ( $child instanceof ScenarioInterface ) {
+					$scenarios[ $child->getLine() ] = $child;
+				} elseif ( is_object( $child ) && is_callable( [ $child, 'getExecutableChildren' ] ) ) {
+					$rule_scenarios = $child->getExecutableChildren();
+					foreach ( $rule_scenarios as $scenario ) {
+						$scenarios[ $scenario->getLine() ] = $scenario;
+					}
+					if ( ! empty( $rule_scenarios ) && is_callable( [ $child, 'getBackground' ] ) && null !== $child->getBackground() ) {
+						$backgrounds[ $child->getBackground()->getLine() ] = $child->getBackground();
+					}
 				}
 			}
 		}
@@ -254,6 +258,9 @@ final class StepChecker {
 		}
 
 		$steps = $feature->hasBackground() ? $feature->getBackground()->getSteps() : [];
+		foreach ( $backgrounds as $background ) {
+			$steps = array_merge( $steps, $background->getSteps() );
+		}
 		foreach ( $scenarios as $scenario ) {
 			if ( $scenario instanceof OutlineNode ) {
 				foreach ( $scenario->getExamples() as $example ) {
@@ -267,12 +274,57 @@ final class StepChecker {
 		$undefined = [];
 		foreach ( $steps as $step ) {
 			if ( ! isset( $undefined[ $step->getLine() ] ) && ! self::is_defined( $step->getText(), $definitions ) ) {
-				$undefined[ $step->getLine() ] = $step->getKeyword() . ' ' . $step->getText();
+				$undefined[ $step->getLine() ] = rtrim( $step->getKeyword() ) . ' ' . $step->getText();
 			}
 		}
 		ksort( $undefined );
 
 		return $undefined;
+	}
+
+	/**
+	 * Parses a feature file as the Behat installation does by default.
+	 *
+	 * A project can configure another Gherkin compatibility mode, so the
+	 * other modes are tried when the default one cannot parse the file.
+	 *
+	 * @param string $contents Contents of the feature file.
+	 * @return FeatureNode|null Null if no mode can parse the file, which
+	 *                          Behat then reports itself.
+	 */
+	private static function parse( $contents ) {
+		$parser = self::parser();
+		$modes  = [ null ];
+		$enum   = 'Behat\\Gherkin\\GherkinCompatibilityMode';
+		if ( class_exists( $enum ) && method_exists( $parser, 'setGherkinCompatibilityMode' ) ) {
+			// Newest first. Behat 4 parses like recent cucumber/gherkin versions by default, Behat 3 in the legacy mode.
+			$modes  = array_reverse( call_user_func( [ $enum, 'cases' ] ) );
+			$legacy = constant( $enum . '::LEGACY' );
+			$behat  = class_exists( '\\Composer\\InstalledVersions' ) && \Composer\InstalledVersions::isInstalled( 'behat/behat' ) ? (string) \Composer\InstalledVersions::getVersion( 'behat/behat' ) : '';
+			if ( version_compare( $behat, '4', '<' ) ) {
+				$others = array_filter(
+					$modes,
+					function ( $mode ) use ( $legacy ) {
+						return $mode !== $legacy;
+					}
+				);
+				$modes  = array_merge( [ $legacy ], $others );
+			}
+		}
+
+		foreach ( $modes as $mode ) {
+			if ( null !== $mode ) {
+				$parser->setGherkinCompatibilityMode( $mode );
+			}
+			try {
+				$feature = $parser->parse( $contents );
+			} catch ( \Exception $exception ) {
+				continue;
+			}
+			return $feature instanceof FeatureNode ? $feature : null;
+		}
+
+		return null;
 	}
 
 	/**
