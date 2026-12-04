@@ -21,6 +21,7 @@ default | Then /^STDOUT should be JSON containing:$/
 default | Given I have (some) apples
 default | Given ~^a widget named (\w+)$~i
 default | Then {^the cache should( not)? be warm$}
+default | Given a file named ":name"
 LISTING;
 
 	/**
@@ -31,7 +32,7 @@ LISTING;
 	}
 
 	public function test_parses_every_definition(): void {
-		$this->assertCount( 12, $this->definitions() );
+		$this->assertCount( 13, $this->definitions() );
 		$this->assertSame( 'Given an empty directory', $this->definitions()[0]['label'] );
 	}
 
@@ -54,6 +55,8 @@ LISTING;
 			'optional word written'   => [ 'Given I have some apples' ],
 			'tilde regex'             => [ 'Given A widget named foo' ],
 			'brace regex'             => [ 'Then the cache should not be warm' ],
+			'quoted placeholder word' => [ 'Given a file named "foo"' ],
+			'quoted placeholder text' => [ 'Given a file named "foo bar"' ],
 		];
 	}
 
@@ -188,6 +191,24 @@ LISTING;
 		$this->assertSame( [ 3, 10 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), [ [ 9, PHP_INT_MAX ] ] ) ) );
 		$this->assertSame( [ 3, 6, 10 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), [ [ 5, 5 ], [ 9, 9 ] ] ) ) );
 		$this->assertSame( [], StepChecker::find_undefined_steps( $feature, $this->definitions(), [ [ 6, 6 ] ] ) );
+
+		$outline = implode(
+			"\n",
+			[
+				'Feature: X',                         // 1
+				'  Scenario Outline: Codes',          // 2
+				'    Then the return code should be <code>', // 3
+				'',                                   // 4
+				'    Examples:',                      // 5
+				'      | code |',                     // 6
+				'      | many |',                     // 7
+				'      | 0    |',                     // 8
+			]
+		);
+
+		// Two paths that select different examples of one outline both count.
+		$this->assertSame( [ 3 ], array_keys( StepChecker::find_undefined_steps( $outline, $this->definitions(), [ [ 7, 7 ], [ 8, 8 ] ] ) ) );
+		$this->assertSame( [], StepChecker::find_undefined_steps( $outline, $this->definitions(), [ [ 8, 8 ] ] ) );
 	}
 
 	public function test_a_rule_background_applies_only_to_the_scenarios_of_its_rule(): void {
@@ -327,10 +348,13 @@ LISTING;
 			$this->assertSame( [ $dir . '/a.feature' => null ], StepChecker::feature_files( [ $dir . '/a.feature:5-*', $dir . '/a.feature' ] ) );
 			$this->assertSame( [ [ 5, PHP_INT_MAX ] ], StepChecker::feature_files( [ $dir . '/a.feature:5-*' ] )[ $dir . '/a.feature' ] );
 
+			$features_folder = getenv( 'BEHAT_FEATURES_FOLDER' );
 			putenv( 'BEHAT_FEATURES_FOLDER=' . $dir . '/sub' );
 			$this->assertSame( [ $dir . '/sub' . DIRECTORY_SEPARATOR . 'b.feature' => null ], StepChecker::feature_files( [] ) );
 		} finally {
-			putenv( 'BEHAT_FEATURES_FOLDER' );
+			if ( isset( $features_folder ) ) {
+				putenv( false === $features_folder ? 'BEHAT_FEATURES_FOLDER' : 'BEHAT_FEATURES_FOLDER=' . $features_folder );
+			}
 			unlink( $dir . '/a.feature' );
 			unlink( $dir . '/sub/b.feature' );
 			unlink( $dir . '/sub/notes.txt' );

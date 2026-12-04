@@ -226,7 +226,8 @@ final class StepChecker {
 	 */
 	public static function turnip_to_regex( $pattern ) {
 		$regex = preg_quote( $pattern, '/' );
-		$regex = (string) preg_replace( '/\\\\:(\w+)/', '(?:"[^"]*"|\'[^\']*\'|[^\s"\']+)', $regex );
+		// Behat's own token: a quoted value, also inside quotes of the pattern itself, or a single word.
+		$regex = (string) preg_replace( '/\\\\:(\w+)/', '["\']?(?:(?<=")[^"]*(?=")|(?<=\')[^\']*(?=\')|\-?[\w\.\,]+)[\'"]?', $regex );
 		// `(word)` is optional, and so are the spaces around it.
 		$regex = (string) preg_replace( '/(\s)?\\\\\(([^\\\]+)\\\\\)(\s)?/', '(?:\1)?(?:\2)?(?:\3)?', $regex );
 		// `word/other` accepts either word; `\/` is a plain slash.
@@ -287,7 +288,8 @@ final class StepChecker {
 			$feature = $filter->filterFeature( $feature );
 		}
 
-		// Each path is a run of its own, so the scenarios its lines select add up.
+		// Each path is a run of its own, so the scenarios its lines select add up. Two paths can select
+		// different examples of one outline, so the scenarios are kept apart even when they share a line.
 		$scenarios = [];
 		$selected  = null === $lines ? [ $feature ] : [];
 		foreach ( (array) $lines as $range ) {
@@ -301,7 +303,7 @@ final class StepChecker {
 			$children = is_callable( [ $filtered, 'getExecutableChildren' ] ) ? $filtered->getExecutableChildren() : call_user_func( [ $filtered, 'getScenarios' ] );
 			foreach ( $children as $child ) {
 				if ( $child instanceof ScenarioInterface ) {
-					$scenarios[ $child->getLine() ] = $child;
+					$scenarios[] = $child;
 				} elseif ( is_object( $child ) && is_callable( [ $child, 'getExecutableChildren' ] ) ) {
 					foreach ( $child->getExecutableChildren() as $scenario ) {
 						// As in Behat, the steps of the background come first, and an outline fills in its examples in them too.
@@ -310,7 +312,7 @@ final class StepChecker {
 						} elseif ( is_callable( [ $child, 'getBackground' ] ) && null !== $child->getBackground() ) {
 							$backgrounds[ $child->getBackground()->getLine() ] = $child->getBackground();
 						}
-						$scenarios[ $scenario->getLine() ] = $scenario;
+						$scenarios[] = $scenario;
 					}
 				}
 			}
