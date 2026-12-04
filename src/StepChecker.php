@@ -147,7 +147,7 @@ final class StepChecker {
 	 */
 	public static function feature_files( array $paths ) {
 		if ( empty( $paths ) ) {
-			$paths = [ 'features' ];
+			$paths = [ getenv( 'BEHAT_FEATURES_FOLDER' ) ?: 'features' ];
 		}
 
 		$files = [];

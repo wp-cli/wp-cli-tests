@@ -6,8 +6,8 @@
  * Usage: php check-feature-steps.php [<behat option or path> ...]
  *
  * Expects to run from the package root with BEHAT_PARAMS set the way
- * run-behat-tests sets it. Exits with 1 if it finds an undefined step, and
- * with 0 if it does not, or if the definitions cannot be listed.
+ * run-behat-tests sets it. Exits with 1 if it finds an undefined step, with 2
+ * if the definitions cannot be listed, and with 0 otherwise.
  */
 
 namespace WP_CLI\Tests;
@@ -33,8 +33,22 @@ function check_feature_steps( array $args ) {
 		return 0;
 	}
 
-	$listing     = (string) shell_exec( escapeshellarg( PHP_BINARY ) . ' vendor/bin/behat --definitions=l --no-colors ' . implode( ' ', array_map( 'escapeshellarg', $args['config'] ) ) . ' 2>/dev/null' );
-	$definitions = StepChecker::parse_definitions( $listing );
+	// A worker of a parallel run gets a list of the scenarios to run, all of which were checked before.
+	foreach ( $args['paths'] as $path ) {
+		if ( is_file( $path ) && '.feature' !== substr( $path, -8 ) ) {
+			return 0;
+		}
+	}
+
+	$listing = [];
+	exec( escapeshellarg( PHP_BINARY ) . ' vendor/bin/behat --definitions=l --no-colors ' . implode( ' ', array_map( 'escapeshellarg', $args['config'] ) ) . ' 2>/dev/null', $listing, $status );
+	if ( 0 !== $status ) {
+		// Some of the definitions may be missing, which run-behat-tests does not take for a finding.
+		fwrite( STDERR, "Could not list the step definitions (exit status {$status}).\n" );
+		return 2;
+	}
+
+	$definitions = StepChecker::parse_definitions( implode( "\n", $listing ) );
 	if ( empty( $definitions ) ) {
 		return 0;
 	}

@@ -322,7 +322,11 @@ LISTING;
 			);
 			$this->assertSame( [ $dir . '/a.feature' => null ], StepChecker::feature_files( [ $dir . '/a.feature:5-*', $dir . '/a.feature' ] ) );
 			$this->assertSame( [ [ 5, PHP_INT_MAX ] ], StepChecker::feature_files( [ $dir . '/a.feature:5-*' ] )[ $dir . '/a.feature' ] );
+
+			putenv( 'BEHAT_FEATURES_FOLDER=' . $dir . '/sub' );
+			$this->assertSame( [ $dir . '/sub' . DIRECTORY_SEPARATOR . 'b.feature' => null ], StepChecker::feature_files( [] ) );
 		} finally {
+			putenv( 'BEHAT_FEATURES_FOLDER' );
 			unlink( $dir . '/a.feature' );
 			unlink( $dir . '/sub/b.feature' );
 			unlink( $dir . '/sub/notes.txt' );
