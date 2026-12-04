@@ -218,8 +218,8 @@ final class StepChecker {
 
 	/**
 	 * Converts a Turnip pattern, such as `a WP install(ation) in :subdir`, to a
-	 * regex the way Behat's TurnipPatternPolicy does, except that a placeholder
-	 * accepts any unquoted word, which can only leave out a false report.
+	 * regex the way Behat's TurnipPatternPolicy does, with the same token for
+	 * a placeholder: a quoted value, or a word of letters, digits, `.` and `,`.
 	 *
 	 * @param string $pattern
 	 * @return string
