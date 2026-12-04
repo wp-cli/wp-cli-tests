@@ -288,12 +288,14 @@ final class StepChecker {
 				if ( $child instanceof ScenarioInterface ) {
 					$scenarios[ $child->getLine() ] = $child;
 				} elseif ( is_object( $child ) && is_callable( [ $child, 'getExecutableChildren' ] ) ) {
-					$rule_scenarios = $child->getExecutableChildren();
-					foreach ( $rule_scenarios as $scenario ) {
+					foreach ( $child->getExecutableChildren() as $scenario ) {
+						// As in Behat, the steps of the background come first, and an outline fills in its examples in them too.
+						if ( is_callable( [ $scenario, 'extractFromRule' ] ) ) {
+							$scenario = $scenario->extractFromRule( $child );
+						} elseif ( is_callable( [ $child, 'getBackground' ] ) && null !== $child->getBackground() ) {
+							$backgrounds[ $child->getBackground()->getLine() ] = $child->getBackground();
+						}
 						$scenarios[ $scenario->getLine() ] = $scenario;
-					}
-					if ( ! empty( $rule_scenarios ) && is_callable( [ $child, 'getBackground' ] ) && null !== $child->getBackground() ) {
-						$backgrounds[ $child->getBackground()->getLine() ] = $child->getBackground();
 					}
 				}
 			}

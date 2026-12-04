@@ -221,6 +221,27 @@ LISTING;
 		$this->assertSame( [ 12 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), [ [ 11, 11 ] ] ) ) );
 		$this->assertSame( [ 12 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), null, [], [ 'second' ] ) ) );
 		$this->assertSame( [ 5 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), [ [ 7, 7 ] ] ) ) );
+
+		$outline = implode(
+			"\n",
+			[
+				'Feature: X',
+				'',
+				'  Rule: With examples',
+				'    Background:',
+				'      Given I have <amount> apples',
+				'',
+				'    Scenario Outline: Counting',
+				'      Given I have apples',
+				'',
+				'      Examples:',
+				'        | amount |',
+				'        | some   |',
+				'        | many   |',
+			]
+		);
+
+		$this->assertSame( [ 5 => 'Given I have many apples' ], StepChecker::find_undefined_steps( $outline, $this->definitions() ) );
 	}
 
 	public function test_option_values_are_not_paths_and_the_configuration_is_kept(): void {
