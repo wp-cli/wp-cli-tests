@@ -87,7 +87,7 @@ class TestBehatTags extends TestCase {
 			$command .= ' ';
 		}
 
-		$command = 'cd ' . escapeshellarg( $this->temp_dir ) . ' && ' . $command . $php_run;
+		$command = 'cd ' . escapeshellarg( $this->temp_dir ) . ' && ' . $command . $php_run . ' 2>' . ( Utils\is_windows() ? 'NUL' : '/dev/null' );
 		$output  = exec( $command );
 
 		return $output;
@@ -298,10 +298,14 @@ class TestBehatTags extends TestCase {
 
 		$behat_tags = dirname( dirname( __DIR__ ) ) . DIRECTORY_SEPARATOR . 'utils' . DIRECTORY_SEPARATOR . 'behat-tags.php';
 
-		// Just to get the get_db_version() function. Prevents unexpected output.
+		// Just to get the get_db_version() function. Point the script at the empty temporary features folder,
+		// so that it does not report on the scenarios of this package on STDERR, which output buffering does not catch.
+		$env_features_folder = getenv( 'BEHAT_FEATURES_FOLDER' );
+		putenv( 'BEHAT_FEATURES_FOLDER=' . $this->temp_dir . DIRECTORY_SEPARATOR . 'features' );
 		ob_start();
 		require $behat_tags;
 		ob_end_clean();
+		putenv( false === $env_features_folder ? 'BEHAT_FEATURES_FOLDER' : "BEHAT_FEATURES_FOLDER=$env_features_folder" );
 
 		// @phpstan-ignore-next-line
 		$db_version         = get_db_version();

@@ -326,14 +326,12 @@ Feature: Test that WP-CLI Behat steps work as expected
       exact content
       """
 
-  @require-wp
   Scenario: Test WP installation steps
     Given a WP installation
     When I run `wp core version`
     Then STDOUT should not be empty
     And the return code should be 0
 
-  @require-wp
   Scenario: Test WP installation steps
     Given a WP 6.8 installation
     When I run `wp core version`
@@ -342,7 +340,6 @@ Feature: Test that WP-CLI Behat steps work as expected
       6.8
       """
 
-  @require-wp
   Scenario: Test WP files and wp-config.php steps
     Given an empty directory
     And WP files
@@ -355,14 +352,12 @@ Feature: Test that WP-CLI Behat steps work as expected
       DB_NAME
       """
 
-  @require-wp
   Scenario: Test WP installation in subdirectory
     Given a WP installation in 'subdir'
     When I run `wp core version` from 'subdir'
     Then STDOUT should not be empty
     And the return code should be 0
 
-  @require-wp
   Scenario: Test version string comparison
     Given a WP installation
     When I run `wp core version`
@@ -395,7 +390,6 @@ Feature: Test that WP-CLI Behat steps work as expected
       name: test
       """
 
-  @require-wp
   Scenario: Test save file as variable
     Given a WP installation
     And a composer.json file:
@@ -564,13 +558,11 @@ Feature: Test that WP-CLI Behat steps work as expected
       Routed by router.php: Hello from index.php
       """
 
-  @require-wp
   Scenario: Test background process launch
     Given a WP installation
     When I launch in the background `wp eval 'sleep(2); echo "done";'`
     # Background process should not block, continuing immediately
 
-  @require-wp
   Scenario: Install plugins and themes from WordPress.org
     Given a WP installation
     And these installed themes:
@@ -590,7 +582,6 @@ Feature: Test that WP-CLI Behat steps work as expected
       version,0.8
       """
 
-  @require-wp
   Scenario: Install cached plugins and themes without requests to WordPress.org
     Given a WP installation
     And these installed themes:
@@ -644,7 +635,6 @@ Feature: Test that WP-CLI Behat steps work as expected
     And the wp-content/themes/oceanly-green/style.css file should exist
     And the wp-content/themes/oceanly/style.css file should exist
 
-  @require-wp
   Scenario: Keep only the listed themes
     Given a WP installation
     And only these installed themes:
@@ -661,7 +651,6 @@ Feature: Test that WP-CLI Behat steps work as expected
     And the wp-content/themes/twentysixteen/style.css file should exist
     And the wp-content/themes/twentyseventeen/style.css file should exist
 
-  @require-wp
   Scenario: Keep only the listed theme and activate it
     Given a WP installation
     And only these installed and active themes:
@@ -676,7 +665,6 @@ Feature: Test that WP-CLI Behat steps work as expected
       twentysixteen,active
       """
 
-  @require-wp
   Scenario: Run setup commands in a single process
     Given a WP installation
     And these setup commands:
@@ -703,14 +691,13 @@ Feature: Test that WP-CLI Behat steps work as expected
       'WP_CLI_TEST_CONSTANT', 'a value'
       """
 
-  @require-wp
   Scenario: Use the plugin and theme directories of a WP installation
     Given a WP installation
     Then the {PLUGIN_DIR}/akismet directory should exist
     And the {THEME_DIR} directory should exist
 
   # Skipped on Windows because WordPress mixes path separators in these paths there.
-  @require-wp @skip-windows
+  @skip-windows
   Scenario: Plugin and theme directory variables match the WordPress constants
     Given a WP installation
     When I run `wp eval 'echo WP_PLUGIN_DIR;'`
@@ -726,7 +713,7 @@ Feature: Test that WP-CLI Behat steps work as expected
       """
 
   # Skipped on Windows because WordPress mixes path separators in these paths there.
-  @require-wp @skip-windows
+  @skip-windows
   Scenario: Plugin and theme directory variables follow a custom wp-content directory
     Given a WP installation
     And a custom wp-content directory
@@ -742,7 +729,6 @@ Feature: Test that WP-CLI Behat steps work as expected
       {THEME_DIR}
       """
 
-  @require-wp
   Scenario: Test custom wp-content directory
     Given a WP installation
     And a custom wp-content directory
@@ -756,25 +742,21 @@ Feature: Test that WP-CLI Behat steps work as expected
     And the {PLUGIN_DIR} directory should exist
     And the {THEME_DIR} directory should exist
 
-  @require-wp
   Scenario: Test WP multisite installation
     Given a WP multisite installation
     When I run `wp core is-installed`
     Then the return code should be 0
 
-  @require-wp
   Scenario: Test WP multisite subdirectory installation
     Given a WP multisite subdirectory installation
     When I run `wp core is-installed --network`
     Then the return code should be 0
 
-  @require-wp
   Scenario: Test WP multisite subdomain installation
     Given a WP multisite subdomain installation
     When I run `wp core is-installed --network`
     Then the return code should be 0
 
-  @require-wp
   Scenario: Test misconfigured WP_CONTENT_DIR
     Given a WP installation
     And a misconfigured WP_CONTENT_DIR constant directory
@@ -793,7 +775,7 @@ Feature: Test that WP-CLI Behat steps work as expected
     Then the {SUITE_CACHE_DIR}/test.txt file should exist
 
   # Skipped on Windows because of curl getaddrinfo() errors.
-  @require-wp @require-composer @skip-windows
+  @require-composer @skip-windows
   Scenario: Test WP installation with Composer
     Given a WP installation with Composer
     Then the composer.json file should exist
@@ -814,14 +796,14 @@ Feature: Test that WP-CLI Behat steps work as expected
       """
 
   # Skipped on Windows because of curl getaddrinfo() errors.
-  @require-wp @require-composer @skip-windows
+  @require-composer @skip-windows
   Scenario: Test WP installation with Composer and custom vendor directory
     Given a WP installation with Composer and a custom vendor directory 'custom-vendor'
     Then the composer.json file should exist
     And the custom-vendor directory should exist
 
   # Skipped on Windows because of curl getaddrinfo() errors.
-  @require-wp @require-composer @skip-windows
+  @require-composer @skip-windows
   Scenario: Test dependency on current wp-cli
     Given a WP installation with Composer
     And a dependency on current wp-cli
@@ -919,7 +901,6 @@ Feature: Test that WP-CLI Behat steps work as expected
     And STDOUT should be a version string == 5.6.2
     And STDOUT should be a version string != 5.6.3
 
-  @require-wp
   Scenario: Test JSON array containing
     Given a WP installation
     When I run `wp eval 'echo json_encode(["apple", "banana", "cherry"]);'`
@@ -928,7 +909,6 @@ Feature: Test that WP-CLI Behat steps work as expected
       ["apple", "banana"]
       """
 
-  @require-wp
   Scenario: Test email sending detection
     Given a WP installation
     And a send-email.php file:
