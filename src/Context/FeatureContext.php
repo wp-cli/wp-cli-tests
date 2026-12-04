@@ -2441,7 +2441,21 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 
 		// The cache includes the SQLite database, stored under "wp-content/database".
 		if ( is_dir( $install_cache_path ) ) {
+			if ( 'scenario-links' === $subdir ) {
+				clearstatcache();
+				$debug2 = [
+					'scenario_files' => $scenario_files,
+					'run_dir_before' => @scandir( $run_dir ),
+					'top_before'     => scandir( $this->variables['RUN_DIR'] ),
+					'cache'          => scandir( $install_cache_path ),
+				];
+			}
 			self::copy_dir( $install_cache_path, $run_dir );
+			if ( 'scenario-links' === $subdir ) {
+				clearstatcache();
+				$debug2['run_dir_after'] = @scandir( $run_dir );
+				fwrite( STDERR, 'DEBUG-LINKS2 ' . json_encode( $debug2 ) . "\n" );
+			}
 
 			if ( 'sqlite' !== self::$db_type ) {
 				$ssl_flag = 'mariadb' === self::$db_type ? ' --skip-ssl-verify-server-cert' : '';
