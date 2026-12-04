@@ -159,4 +159,30 @@ LISTING;
 			StepChecker::split_args( [ '--tags', '@smoke', '--profile', 'ci', '-cbehat.yml', '--format=progress', 'features/a.feature:10' ] )
 		);
 	}
+
+	public function test_feature_files_keep_the_selected_lines(): void {
+		$dir = sys_get_temp_dir() . '/wp-cli-step-checker-' . uniqid();
+		mkdir( $dir . '/sub', 0777, true );
+		touch( $dir . '/a.feature' );
+		touch( $dir . '/sub/b.feature' );
+		touch( $dir . '/sub/notes.txt' );
+
+		try {
+			$this->assertSame(
+				[
+					$dir . '/a.feature'     => [ [ 10, 10 ], [ 20, 30 ] ],
+					$dir . '/sub/b.feature' => null,
+				],
+				StepChecker::feature_files( [ $dir . '/a.feature:10', $dir . '/a.feature:20-30', $dir . '/sub', $dir . '/missing.feature' ] )
+			);
+			$this->assertSame( [ $dir . '/a.feature' => null ], StepChecker::feature_files( [ $dir . '/a.feature:5-*', $dir . '/a.feature' ] ) );
+			$this->assertSame( [ [ 5, PHP_INT_MAX ] ], StepChecker::feature_files( [ $dir . '/a.feature:5-*' ] )[ $dir . '/a.feature' ] );
+		} finally {
+			unlink( $dir . '/a.feature' );
+			unlink( $dir . '/sub/b.feature' );
+			unlink( $dir . '/sub/notes.txt' );
+			rmdir( $dir . '/sub' );
+			rmdir( $dir );
+		}
+	}
 }
