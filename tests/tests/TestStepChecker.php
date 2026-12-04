@@ -170,7 +170,7 @@ LISTING;
 		try {
 			$this->assertSame(
 				[
-					$dir . '/a.feature'     => [ [ 10, 10 ], [ 20, 30 ] ],
+					$dir . '/a.feature' => [ [ 10, 10 ], [ 20, 30 ] ],
 					$dir . '/sub' . DIRECTORY_SEPARATOR . 'b.feature' => null,
 				],
 				StepChecker::feature_files( [ $dir . '/a.feature:10', $dir . '/a.feature:20-30', $dir . '/sub', $dir . '/missing.feature' ] )
