@@ -455,8 +455,10 @@ trait ThenStepDefinitions {
 		$exists = static function ( $path ) use ( $type ) {
 			// Clear the stat cache for the path first to avoid
 			// potentially inaccurate results when files change outside of PHP.
+			// The realpath cache goes too, as it can still resolve the path
+			// through a symbolic link that has since been removed.
 			// See https://www.php.net/manual/en/function.clearstatcache.php
-			clearstatcache( false, $path );
+			clearstatcache( true, $path );
 
 			if ( 'directory' === $type ) {
 				return is_dir( $path );
