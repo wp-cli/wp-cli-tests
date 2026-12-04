@@ -91,6 +91,7 @@ class TestAgentReportDefaults extends TestCase {
 			'no agent'                  => [ [], '' ],
 			'Claude Code'               => [ [ 'CLAUDECODE' => '1' ], '-q --report=emacs' ],
 			'generic AI_AGENT marker'   => [ [ 'AI_AGENT' => 'some-agent' ], '-q --report=emacs' ],
+			'Antigravity'               => [ [ 'ANTIGRAVITY_AGENT' => '1' ], '-q --report=emacs' ],
 			'agent opted out'           => [
 				[
 					'CLAUDECODE'        => '1',
