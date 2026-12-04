@@ -241,7 +241,11 @@ LISTING;
 			]
 		);
 
-		$this->assertSame( [ 5 => 'Given I have many apples' ], StepChecker::find_undefined_steps( $outline, $this->definitions() ) );
+		// Behat 3 parses in the legacy mode by default, which reads the rule as part of the description,
+		// so that its background becomes the background of the feature, which an outline does not fill in.
+		$behat_3  = version_compare( (string) \Composer\InstalledVersions::getVersion( 'behat/behat' ), '4', '<' );
+		$expected = $behat_3 ? 'Given I have <amount> apples' : 'Given I have many apples';
+		$this->assertSame( [ 5 => $expected ], StepChecker::find_undefined_steps( $outline, $this->definitions() ) );
 	}
 
 	public function test_option_values_are_not_paths_and_the_configuration_is_kept(): void {
