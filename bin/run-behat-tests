@@ -325,6 +325,19 @@ fi
 # Generate the tags to apply environment-specific filters.
 BEHAT_TAGS=$(php "$WP_CLI_TESTS_ROOT"/utils/behat-tags.php)
 
+# Report steps that no definition matches before any scenario is set up, each
+# with the closest existing steps. Behat would only report them once a scenario
+# reached them, and suggest snippets for new step definitions instead.
+CHECK_STEPS=1
+for arg in "$@"; do
+	case "$arg" in
+		-d*|--definitions|--definitions=*|--rerun|--init|-h|--help|--story-syntax) CHECK_STEPS="";;
+	esac
+done
+if [ -n "${CHECK_STEPS}" ] && ! php "$WP_CLI_TESTS_ROOT"/utils/check-feature-steps.php "$@"; then
+	exit 1
+fi
+
 BEHAT_EXTRA_ARGS=()
 if [[ "${WP_CLI_TEST_COVERAGE}" == "true" ]] && vendor/bin/behat --help 2>/dev/null | grep -q 'xdebug'; then
 	BEHAT_EXTRA_ARGS+=('--xdebug')
