@@ -259,6 +259,27 @@ LISTING;
 		$this->assertTrue( StepChecker::split_args( $args )['skip'] );
 	}
 
+	public function test_filters_in_the_configuration_skip_the_check(): void {
+		$dir = sys_get_temp_dir() . '/wp-cli-step-checker-config-' . uniqid();
+		mkdir( $dir );
+		file_put_contents( $dir . '/behat.yml', "default:\n  suites:\n    default:\n      paths:\n        - features\n" );
+		file_put_contents( $dir . '/filtered.yml', "default:\n  suites:\n    default:\n      filters:\n        tags: '~@broken'\n" );
+
+		try {
+			$this->assertFalse( StepChecker::config_may_filter( [], $dir, '' ) );
+			$this->assertFalse( StepChecker::config_may_filter( [ '-p', 'default' ], $dir, '{"suites":{"default":{"paths":["features"]}}}' ) );
+			$this->assertTrue( StepChecker::config_may_filter( [], $dir, '{"suites":{"default":{"filters":{"tags":"~@broken"}}}}' ) );
+			$this->assertTrue( StepChecker::config_may_filter( [ '-c', 'filtered.yml' ], $dir, '' ) );
+			$this->assertTrue( StepChecker::config_may_filter( [ '--config=' . $dir . '/filtered.yml' ], '/nonexistent', '' ) );
+
+			file_put_contents( $dir . '/behat.yml', "imports:\n  - filtered.yml\n" );
+			$this->assertTrue( StepChecker::config_may_filter( [], $dir, '' ) );
+		} finally {
+			array_map( 'unlink', (array) glob( $dir . '/*' ) );
+			rmdir( $dir );
+		}
+	}
+
 	public function test_feature_files_keep_the_selected_lines(): void {
 		$dir = sys_get_temp_dir() . '/wp-cli-step-checker-' . uniqid();
 		mkdir( $dir . '/sub', 0777, true );

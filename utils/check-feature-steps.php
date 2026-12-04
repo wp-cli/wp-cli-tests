@@ -29,7 +29,7 @@ function check_feature_steps( array $args ) {
 	}
 
 	$args = StepChecker::split_args( $args );
-	if ( $args['skip'] ) {
+	if ( $args['skip'] || StepChecker::config_may_filter( $args['config'], (string) getcwd(), (string) getenv( 'BEHAT_PARAMS' ) ) ) {
 		return 0;
 	}
 

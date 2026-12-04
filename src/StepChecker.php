@@ -93,6 +93,52 @@ final class StepChecker {
 	}
 
 	/**
+	 * Whether the Behat configuration might filter scenarios of its own.
+	 *
+	 * Behat applies the filters of the configuration on top of the ones on
+	 * the command line, which the checker does not follow. It treats any
+	 * mention of filters, or any import that might hold them, in the
+	 * configuration files or in BEHAT_PARAMS as a filter.
+	 *
+	 * @param string[] $config       Configuration options from split_args().
+	 * @param string   $dir          Directory Behat runs in.
+	 * @param string   $behat_params Value of BEHAT_PARAMS.
+	 * @return bool
+	 */
+	public static function config_may_filter( array $config, $dir, $behat_params ) {
+		if ( false !== stripos( $behat_params, 'filter' ) ) {
+			return true;
+		}
+
+		$files = [];
+		for ( $i = 0, $count = count( $config ); $i < $count; $i++ ) {
+			if ( in_array( $config[ $i ], [ '-c', '--config' ], true ) && $i + 1 < $count ) {
+				$files[] = $config[ ++$i ];
+			} elseif ( 0 === strpos( $config[ $i ], '--config=' ) ) {
+				$files[] = substr( $config[ $i ], strlen( '--config=' ) );
+			} elseif ( preg_match( '/^-c(.+)$/', $config[ $i ], $matches ) ) {
+				$files[] = $matches[1];
+			}
+		}
+		if ( empty( $files ) ) {
+			foreach ( [ '', 'config/' ] as $folder ) {
+				foreach ( [ 'behat.php', 'behat.dist.php', 'behat.yaml', 'behat.yml', 'behat.yaml.dist', 'behat.yml.dist', 'behat.dist.yaml', 'behat.dist.yml' ] as $name ) {
+					$files[] = $folder . $name;
+				}
+			}
+		}
+
+		foreach ( $files as $file ) {
+			$path = preg_match( '#^(?:/|[A-Za-z]:[\\\\/])#', $file ) ? $file : $dir . '/' . $file;
+			if ( is_file( $path ) && preg_match( '/filter|import/i', (string) file_get_contents( $path ) ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
 	 * Lists the feature files that the given Behat paths point to, each with the
 	 * line ranges that select its scenarios, or null for all of them.
 	 *
