@@ -2,6 +2,17 @@
 
 namespace WP_CLI\Tests;
 
+use Behat\Gherkin\Filter\LineFilter;
+use Behat\Gherkin\Filter\LineRangeFilter;
+use Behat\Gherkin\Filter\NameFilter;
+use Behat\Gherkin\Filter\TagFilter;
+use Behat\Gherkin\Keywords\CachedArrayKeywords;
+use Behat\Gherkin\Lexer;
+use Behat\Gherkin\Node\FeatureNode;
+use Behat\Gherkin\Node\OutlineNode;
+use Behat\Gherkin\Node\ScenarioInterface;
+use Behat\Gherkin\Parser;
+
 /**
  * Finds steps in feature files that no step definition matches, and suggests
  * the closest existing ones.
@@ -18,40 +29,67 @@ final class StepChecker {
 	const VALUE_OPTIONS = [ '-s', '--suite', '-f', '--format', '-o', '--out', '--format-settings', '--editor-url', '--remove-prefix', '--lang', '--name', '--tags', '--tag-expression', '--role', '--narrative', '-d', '--definitions', '--snippets-type', '--order', '-p', '--profile', '-c', '--config' ];
 
 	/**
-	 * Splits the given Behat arguments into the paths and the options that pick
-	 * the configuration, which the definitions have to be listed with.
+	 * Splits the given Behat arguments into the paths, the filters that select
+	 * scenarios, and the options that pick the configuration, which the
+	 * definitions have to be listed with.
+	 *
+	 * `skip` is set when the run selects its scenarios in a way this cannot
+	 * follow: with a tag expression, a role or narrative filter, or a profile,
+	 * suite or configuration file that may have paths of its own.
 	 *
 	 * @param string[] $args Command-line arguments, options included.
-	 * @return array{paths: string[], config: string[]}
+	 * @return array{paths: string[], config: string[], tags: string[], names: string[], skip: bool}
 	 */
 	public static function split_args( array $args ) {
-		$paths  = [];
-		$config = [];
+		$result         = [
+			'paths'  => [],
+			'config' => [],
+			'tags'   => [],
+			'names'  => [],
+			'skip'   => false,
+		];
+		$selects_config = false;
+
 		for ( $i = 0, $count = count( $args ); $i < $count; $i++ ) {
 			$arg = $args[ $i ];
 			if ( '' === $arg ) {
 				continue;
 			}
 			if ( '-' !== $arg[0] ) {
-				$paths[] = $arg;
+				$result['paths'][] = $arg;
 				continue;
 			}
+
 			$takes_next = in_array( $arg, self::VALUE_OPTIONS, true ) && $i + 1 < $count;
-			if ( preg_match( '/^(?:-[cp]|--config(?:=|$)|--profile(?:=|$))/', $arg ) ) {
-				$config[] = $arg;
-				if ( $takes_next ) {
-					$config[] = $args[ $i + 1 ];
+			$value      = $takes_next ? $args[ $i + 1 ] : (string) substr( $arg, (int) strpos( $arg, '=' ) + 1 );
+			$option     = $takes_next || false === strpos( $arg, '=' ) ? $arg : substr( $arg, 0, (int) strpos( $arg, '=' ) );
+
+			if ( preg_match( '/^(?:-[cps]|--config(?:=|$)|--profile(?:=|$)|--suite(?:=|$))/', $arg ) ) {
+				$selects_config = true;
+				if ( ! preg_match( '/^(?:-s|--suite)/', $arg ) ) {
+					$result['config'][] = $arg;
+					if ( $takes_next ) {
+						$result['config'][] = $args[ $i + 1 ];
+					}
 				}
+			} elseif ( '--tags' === $option ) {
+				$result['tags'][] = $value;
+			} elseif ( '--name' === $option ) {
+				$result['names'][] = $value;
+			} elseif ( in_array( $option, [ '--tag-expression', '--role', '--narrative' ], true ) ) {
+				$result['skip'] = true;
 			}
+
 			if ( $takes_next ) {
 				++$i;
 			}
 		}
 
-		return [
-			'paths'  => $paths,
-			'config' => $config,
-		];
+		if ( $selects_config && empty( $result['paths'] ) ) {
+			$result['skip'] = true;
+		}
+
+		return $result;
 	}
 
 	/**
@@ -153,99 +191,103 @@ final class StepChecker {
 	}
 
 	/**
-	 * Lists the steps of a feature file that no definition matches.
+	 * Lists the steps of a feature file that no definition matches, in the
+	 * scenarios that Behat would run with the same paths and filters.
 	 *
-	 * Steps of a scenario outline that hold a `<placeholder>` are only
-	 * checked once the placeholder is filled in, so they are left out.
+	 * The scenarios are selected with Behat's own Gherkin parser and filters,
+	 * and the steps of a scenario outline are checked once per example, with
+	 * its values filled in.
 	 *
 	 * @param string                                          $contents    Contents of the feature file.
 	 * @param array<int, array{label: string, regex: string}> $definitions
 	 * @param array<int, array{int, int}>|null                $lines       Line ranges that select scenarios,
-	 *                                                                     as in `file.feature:10-20`. Only
-	 *                                                                     the scenarios they touch and the
-	 *                                                                     backgrounds are checked. Null
-	 *                                                                     checks the whole file.
-	 * @return array<int, string> Undefined steps, keyed by line number.
+	 *                                                                     as in `file.feature:10-20`, or
+	 *                                                                     null for all of them.
+	 * @param string[]                                        $tags        Values of `--tags`, all of which
+	 *                                                                     have to match.
+	 * @param string[]                                        $names       Values of `--name`, all of which
+	 *                                                                     have to match.
+	 * @return array<int, string> Undefined steps, with their keyword, keyed by line number.
 	 */
-	public static function find_undefined_steps( $contents, array $definitions, $lines = null ) {
+	public static function find_undefined_steps( $contents, array $definitions, $lines = null, array $tags = [], array $names = [] ) {
+		try {
+			$feature = self::parser()->parse( $contents );
+		} catch ( \Exception $exception ) {
+			// Behat reports a feature file it cannot parse itself.
+			return [];
+		}
+
+		if ( ! $feature instanceof FeatureNode ) {
+			return [];
+		}
+
+		$filters = [];
+		foreach ( $tags as $tag ) {
+			$filters[] = new TagFilter( $tag );
+		}
+		foreach ( $names as $name ) {
+			$filters[] = new NameFilter( $name );
+		}
+		foreach ( $filters as $filter ) {
+			$feature = $filter->filterFeature( $feature );
+		}
+
+		// Each path is a run of its own, so the scenarios its lines select add up.
+		$scenarios = [];
+		$selected  = null === $lines ? [ $feature ] : [];
+		foreach ( (array) $lines as $range ) {
+			$filter     = $range[0] === $range[1] ? new LineFilter( $range[0] ) : new LineRangeFilter( $range[0], PHP_INT_MAX === $range[1] ? '*' : $range[1] );
+			$selected[] = $filter->filterFeature( $feature );
+		}
+		foreach ( $selected as $filtered ) {
+			// Newer versions of behat/gherkin deprecate getScenarios() for this.
+			$children = is_callable( [ $filtered, 'getExecutableChildren' ] ) ? $filtered->getExecutableChildren() : call_user_func( [ $filtered, 'getScenarios' ] );
+			foreach ( $children as $scenario ) {
+				if ( $scenario instanceof ScenarioInterface ) {
+					$scenarios[ $scenario->getLine() ] = $scenario;
+				}
+			}
+		}
+
+		if ( empty( $scenarios ) ) {
+			return [];
+		}
+
+		$steps = $feature->hasBackground() ? $feature->getBackground()->getSteps() : [];
+		foreach ( $scenarios as $scenario ) {
+			if ( $scenario instanceof OutlineNode ) {
+				foreach ( $scenario->getExamples() as $example ) {
+					$steps = array_merge( $steps, $example->getSteps() );
+				}
+			} else {
+				$steps = array_merge( $steps, $scenario->getSteps() );
+			}
+		}
+
 		$undefined = [];
-		$fence     = null;
-		$scenario  = null; // Line of the scenario the steps belong to, 0 for a background.
-		$starts    = [];
-		$steps     = [];
-
-		foreach ( preg_split( '/\R/', $contents ) ?: [] as $index => $line ) {
-			$trimmed = trim( $line );
-
-			// Behat opens and closes a doc string at a line that starts with the delimiter.
-			if ( preg_match( '/^("""|```)/', $trimmed, $delimiter ) ) {
-				if ( null === $fence ) {
-					$fence = $delimiter[1];
-					continue;
-				}
-				if ( $fence === $delimiter[1] ) {
-					$fence = null;
-					continue;
-				}
-			}
-
-			if ( null !== $fence ) {
-				continue;
-			}
-
-			if ( preg_match( '/^(?:(Background)|Scenario(?: Outline| Template)?|Example|(Rule|Feature))\s*:/', $trimmed, $header ) ) {
-				$starts[] = $index + 1;
-				$scenario = ! empty( $header[1] ) ? 0 : ( ! empty( $header[2] ) ? null : $index + 1 );
-				continue;
-			}
-
-			if ( preg_match( '/^(?:Given|When|Then|And|But|\*)\s+(.+)$/', $trimmed, $matches ) ) {
-				$steps[ $index + 1 ] = [ $matches[1], $trimmed, $scenario ];
+		foreach ( $steps as $step ) {
+			if ( ! isset( $undefined[ $step->getLine() ] ) && ! self::is_defined( $step->getText(), $definitions ) ) {
+				$undefined[ $step->getLine() ] = $step->getKeyword() . ' ' . $step->getText();
 			}
 		}
-
-		foreach ( $steps as $line => $step ) {
-			list( $text, $trimmed, $scenario ) = $step;
-
-			if ( null !== $lines && ( null === $scenario || ( 0 !== $scenario && ! self::is_selected( $scenario, $starts, $lines ) ) ) ) {
-				continue;
-			}
-
-			if ( self::is_defined( $text, $definitions ) || preg_match( '/<[^>\s]+>/', $text ) ) {
-				continue;
-			}
-
-			$undefined[ $line ] = $trimmed;
-		}
+		ksort( $undefined );
 
 		return $undefined;
 	}
 
 	/**
-	 * Whether any of the selected line ranges touches the scenario that starts
-	 * at the given line, its examples included.
+	 * The Gherkin parser of the Behat installation.
 	 *
-	 * @param int                         $scenario Line of the scenario.
-	 * @param array<int, int>             $starts   Lines at which a scenario, background, rule or feature starts.
-	 * @param array<int, array{int, int}> $lines    Selected line ranges.
-	 * @return bool
+	 * @return Parser
 	 */
-	private static function is_selected( $scenario, array $starts, array $lines ) {
-		$end = PHP_INT_MAX;
-		foreach ( $starts as $start ) {
-			if ( $start > $scenario ) {
-				$end = $start - 1;
-				break;
-			}
+	private static function parser() {
+		// Older versions of behat/gherkin ship the keywords in their root folder, newer ones still do.
+		$dir = dirname( (string) ( new \ReflectionClass( CachedArrayKeywords::class ) )->getFileName() );
+		while ( ! file_exists( $dir . '/i18n.php' ) && dirname( $dir ) !== $dir ) {
+			$dir = dirname( $dir );
 		}
 
-		foreach ( $lines as $range ) {
-			if ( $range[0] <= $end && $range[1] >= $scenario ) {
-				return true;
-			}
-		}
-
-		return false;
+		return new Parser( new Lexer( new CachedArrayKeywords( $dir . '/i18n.php' ) ) );
 	}
 
 	/**

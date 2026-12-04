@@ -70,15 +70,13 @@ LISTING;
 			"\n",
 			[
 				'Feature: X',
-				'  Scenario Outline: Y',
+				'  Scenario: Y',
 				'    Given an empty directory',
 				'    Then STDOUT should equal:',
 				'      """',
 				'      Then this line is not a step',
 				'      """',
 				'    And the exit code should be 0',
-				'    And the return code should be <code>',
-				'    | not | a step |',
 			]
 		);
 
@@ -89,6 +87,46 @@ LISTING;
 			],
 			StepChecker::find_undefined_steps( $feature, $this->definitions() )
 		);
+	}
+
+	public function test_outline_steps_are_checked_per_example(): void {
+		$feature = implode(
+			"\n",
+			[
+				'Feature: X',
+				'  Scenario Outline: Y',
+				'    Then the return code should be <code>',
+				'    And the <noun> code should be 0',
+				'',
+				'    Examples:',
+				'      | code | noun   |',
+				'      | 0    | return |',
+				'      | 1    | exit   |',
+			]
+		);
+
+		$this->assertSame( [ 4 => 'And the exit code should be 0' ], StepChecker::find_undefined_steps( $feature, $this->definitions() ) );
+	}
+
+	public function test_tags_and_names_select_scenarios_like_behat(): void {
+		$feature = implode(
+			"\n",
+			[
+				'Feature: X',
+				'',
+				'  @wip',
+				'  Scenario: Unfinished',
+				'    Given a step that does not exist yet',
+				'',
+				'  Scenario: Finished',
+				'    Given another missing step',
+			]
+		);
+
+		$this->assertSame( [ 5, 8 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions() ) ) );
+		$this->assertSame( [ 8 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), null, [ '~@wip&&~@broken' ] ) ) );
+		$this->assertSame( [], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), null, [ '~@wip', '@wip' ] ) ) );
+		$this->assertSame( [ 5 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), null, [], [ 'Unfinished' ] ) ) );
 	}
 
 	/**
@@ -148,6 +186,8 @@ LISTING;
 		$this->assertSame( [ 3, 6, 10 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions() ) ) );
 		$this->assertSame( [ 3, 6 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), [ [ 5, 5 ] ] ) ) );
 		$this->assertSame( [ 3, 10 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), [ [ 9, PHP_INT_MAX ] ] ) ) );
+		$this->assertSame( [ 3, 6, 10 ], array_keys( StepChecker::find_undefined_steps( $feature, $this->definitions(), [ [ 5, 5 ], [ 9, 9 ] ] ) ) );
+		$this->assertSame( [], StepChecker::find_undefined_steps( $feature, $this->definitions(), [ [ 6, 6 ] ] ) );
 	}
 
 	public function test_option_values_are_not_paths_and_the_configuration_is_kept(): void {
@@ -155,9 +195,35 @@ LISTING;
 			[
 				'paths'  => [ 'features/a.feature:10' ],
 				'config' => [ '--profile', 'ci', '-cbehat.yml' ],
+				'tags'   => [ '~@broken', '@smoke' ],
+				'names'  => [ 'install' ],
+				'skip'   => false,
 			],
-			StepChecker::split_args( [ '--tags', '@smoke', '--profile', 'ci', '-cbehat.yml', '--format=progress', 'features/a.feature:10' ] )
+			StepChecker::split_args( [ '--tags=~@broken', '--tags', '@smoke', '--name=install', '--profile', 'ci', '-cbehat.yml', '--format=progress', 'features/a.feature:10' ] )
 		);
+	}
+
+	/**
+	 * @return array<string, array{string[]}>
+	 */
+	public static function data_unfollowed_selections(): array {
+		return [
+			'tag expression'            => [ [ '--tag-expression', 'not @wip' ] ],
+			'role'                      => [ [ '--role=admin', 'features/a.feature' ] ],
+			'profile without paths'     => [ [ '-p', 'ci' ] ],
+			'suite without paths'       => [ [ '--suite=core' ] ],
+			'config file without paths' => [ [ '--config=custom.yml' ] ],
+		];
+	}
+
+	/**
+	 * @dataProvider data_unfollowed_selections
+	 *
+	 * @param string[] $args
+	 */
+	#[DataProvider( 'data_unfollowed_selections' )] // phpcs:ignore PHPCompatibility.Attributes.NewAttributes.PHPUnitAttributeFound
+	public function test_selections_it_cannot_follow_skip_the_check( array $args ): void {
+		$this->assertTrue( StepChecker::split_args( $args )['skip'] );
 	}
 
 	public function test_feature_files_keep_the_selected_lines(): void {

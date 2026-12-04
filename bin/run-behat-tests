@@ -334,7 +334,7 @@ for arg in "$@"; do
 		-d*|--definitions|--definitions=*|--rerun|--rerun-only|--init|-h|--help|--story-syntax) CHECK_STEPS="";;
 	esac
 done
-if [ -n "${CHECK_STEPS}" ] && ! php "$WP_CLI_TESTS_ROOT"/utils/check-feature-steps.php "$@"; then
+if [ -n "${CHECK_STEPS}" ] && ! php "$WP_CLI_TESTS_ROOT"/utils/check-feature-steps.php "$BEHAT_TAGS" "$@"; then
 	exit 1
 fi
 
