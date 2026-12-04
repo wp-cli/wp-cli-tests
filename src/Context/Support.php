@@ -26,6 +26,10 @@ trait Support {
 			$stderr = (string) $this->result->stderr;
 		}
 
+		if ( preg_match( "/'([^']+)' is not a registered wp command\./", $stderr, $matches ) ) {
+			return "\n\nThe WP-CLI command `{$matches[1]}` is not installed. Only the commands of the packages in composer.json (`require` or `require-dev`) can be run in the tests, so add the package that provides it there.";
+		}
+
 		if (
 			! preg_match( '/\b(?:sh|bash|dash|zsh)(?:: line \d+|: \d+)?: ([A-Za-z0-9_.+-]+): (?:command )?not found/', $stderr, $matches )
 			&& ! preg_match( "/'([A-Za-z0-9_.+-]+)' is not recognized as an internal or external command/", $stderr, $matches )

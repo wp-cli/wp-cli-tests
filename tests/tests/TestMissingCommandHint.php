@@ -48,6 +48,13 @@ class TestMissingCommandHint extends TestCase {
 		];
 	}
 
+	public function test_unregistered_wp_commands_point_to_composer_json(): void {
+		$this->assertStringContainsString(
+			'The WP-CLI command `scaffold` is not installed. Only the commands of the packages in composer.json',
+			$this->hint( "Error: 'scaffold' is not a registered wp command. See 'wp help' for available commands.\n" )
+		);
+	}
+
 	public function test_other_errors_get_no_hint(): void {
 		$this->assertSame( '', $this->hint( "Error: not found\n" ) );
 		$this->assertSame( '', $this->hint( "Error: Plugin: not found\n" ) );

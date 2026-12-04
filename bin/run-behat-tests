@@ -1,5 +1,13 @@
 #!/bin/bash
 
+# AI coding agents pay for every byte of a report they read back, so they get
+# the compact, uncolored one by default. Setting NO_COLOR or WP_CLI_TEST_QUIET
+# to an empty string keeps the full report.
+if [ -n "${AI_AGENT}${CLAUDECODE}${CODEX_SANDBOX}${CURSOR_AGENT}${GEMINI_CLI}${ANTIGRAVITY_AGENT}" ]; then
+	[ -n "${NO_COLOR+set}" ] || export NO_COLOR=1
+	[ -n "${WP_CLI_TEST_QUIET+set}" ] || export WP_CLI_TEST_QUIET=1
+fi
+
 # Run the Behat tests only if a Behat config file is found.
 if [ ! -f "behat.yml" ] && [ ! -f "behat.php" ] && [ ! -f "behat.dist.php" ]; then
 	echo 'Did not detect "behat.yml" file, skipping Behat tests.'
@@ -316,6 +324,27 @@ fi
 
 # Generate the tags to apply environment-specific filters.
 BEHAT_TAGS=$(php "$WP_CLI_TESTS_ROOT"/utils/behat-tags.php)
+
+# Report steps that no definition matches before any scenario is set up, each
+# with the closest existing steps. Behat would only report them once a scenario
+# reached them, and suggest snippets for new step definitions instead.
+CHECK_STEPS=1
+for arg in "$@"; do
+	case "$arg" in
+		-d*|--definitions|--definitions=*|--rerun|--rerun-only|--init|-h|--help|--story-syntax) CHECK_STEPS="";;
+	esac
+done
+# Only a finding stops the run: if the check itself fails, for example because the PHP on the host
+# cannot load the project's dependencies, Behat runs as it would without it.
+if [ -n "${CHECK_STEPS}" ]; then
+	CHECK_STEPS_STATUS=0
+	php "$WP_CLI_TESTS_ROOT"/utils/check-feature-steps.php "$BEHAT_TAGS" "$@" || CHECK_STEPS_STATUS=$?
+	if [ "${CHECK_STEPS_STATUS}" -eq 1 ]; then
+		exit 1
+	elif [ "${CHECK_STEPS_STATUS}" -ne 0 ]; then
+		echo "Warning: could not check the feature files for undefined steps (exit status ${CHECK_STEPS_STATUS}), running Behat without the check." >&2
+	fi
+fi
 
 BEHAT_EXTRA_ARGS=()
 if [[ "${WP_CLI_TEST_COVERAGE}" == "true" ]] && vendor/bin/behat --help 2>/dev/null | grep -q 'xdebug'; then
