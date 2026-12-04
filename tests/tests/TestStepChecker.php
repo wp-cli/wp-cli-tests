@@ -246,6 +246,10 @@ LISTING;
 		$behat_3  = version_compare( (string) \Composer\InstalledVersions::getVersion( 'behat/behat' ), '4', '<' );
 		$expected = $behat_3 ? 'Given I have <amount> apples' : 'Given I have many apples';
 		$this->assertSame( [ 5 => $expected ], StepChecker::find_undefined_steps( $outline, $this->definitions() ) );
+
+		// A project on Behat 3 may parse like recent cucumber/gherkin versions, which fills in the examples.
+		$defined = str_replace( '| many   |', '| some   |', $outline );
+		$this->assertSame( [], StepChecker::find_undefined_steps( $defined, $this->definitions() ) );
 	}
 
 	public function test_option_values_are_not_paths_and_the_configuration_is_kept(): void {

@@ -256,11 +256,26 @@ final class StepChecker {
 	 * @return array<int, string> Undefined steps, with their keyword, keyed by line number.
 	 */
 	public static function find_undefined_steps( $contents, array $definitions, $lines = null, array $tags = [], array $names = [] ) {
-		$feature = self::parse( $contents );
-		if ( null === $feature ) {
-			return [];
+		// A project can configure the Gherkin compatibility mode, which may read a file differently, so
+		// only steps that are undefined however the file is read are reported, in the default reading.
+		$undefined = null;
+		foreach ( self::parse( $contents ) as $feature ) {
+			$found     = self::undefined_steps_in( $feature, $definitions, $lines, $tags, $names );
+			$undefined = null === $undefined ? $found : array_intersect_key( $undefined, $found );
 		}
 
+		return (array) $undefined;
+	}
+
+	/**
+	 * @param FeatureNode                                     $feature
+	 * @param array<int, array{label: string, regex: string}> $definitions
+	 * @param array<int, array{int, int}>|null                $lines
+	 * @param string[]                                        $tags
+	 * @param string[]                                        $names
+	 * @return array<int, string>
+	 */
+	private static function undefined_steps_in( FeatureNode $feature, array $definitions, $lines, array $tags, array $names ) {
 		$filters = [];
 		foreach ( $tags as $tag ) {
 			$filters[] = new TagFilter( $tag );
@@ -331,14 +346,13 @@ final class StepChecker {
 	}
 
 	/**
-	 * Parses a feature file as the Behat installation does by default.
+	 * Parses a feature file in every Gherkin compatibility mode that can.
 	 *
-	 * A project can configure another Gherkin compatibility mode, so the
-	 * other modes are tried when the default one cannot parse the file.
+	 * The reading of the mode the Behat installation uses by default comes
+	 * first. None if no mode can parse the file, which Behat then reports.
 	 *
 	 * @param string $contents Contents of the feature file.
-	 * @return FeatureNode|null Null if no mode can parse the file, which
-	 *                          Behat then reports itself.
+	 * @return FeatureNode[]
 	 */
 	private static function parse( $contents ) {
 		$parser = self::parser();
@@ -360,6 +374,7 @@ final class StepChecker {
 			}
 		}
 
+		$features = [];
 		foreach ( $modes as $mode ) {
 			if ( null !== $mode ) {
 				$parser->setGherkinCompatibilityMode( $mode );
@@ -369,10 +384,12 @@ final class StepChecker {
 			} catch ( \Exception $exception ) {
 				continue;
 			}
-			return $feature instanceof FeatureNode ? $feature : null;
+			if ( $feature instanceof FeatureNode ) {
+				$features[] = $feature;
+			}
 		}
 
-		return null;
+		return $features;
 	}
 
 	/**
