@@ -58,11 +58,12 @@ class TestAgentReportDefaults extends TestCase {
 	private function phpcs_args( array $env ): string {
 		// The variables go through env(1), because proc_open() drops the ones
 		// that are set to an empty string.
-		$command = [ 'env' ];
+		// A string rather than an array, which proc_open() only takes as of PHP 7.4.
+		$command = 'env';
 		foreach ( $env as $name => $value ) {
-			$command[] = "{$name}={$value}";
+			$command .= ' ' . escapeshellarg( "{$name}={$value}" );
 		}
-		$command[] = dirname( __DIR__, 2 ) . '/bin/run-phpcs-tests';
+		$command .= ' ' . escapeshellarg( dirname( __DIR__, 2 ) . '/bin/run-phpcs-tests' );
 
 		$process = proc_open(
 			$command,
