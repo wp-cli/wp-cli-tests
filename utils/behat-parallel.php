@@ -389,11 +389,7 @@ function wp_cli_tests_docker_php_version() {
 function wp_cli_tests_docker_php_image( $version ) {
 	$image = "wp-cli-tests-php:{$version}";
 
-	// The official images build PHP thread-safe in the cli variant from PHP 8.6 on, and offer the
-	// non-thread-safe build of the GitHub runners as the nts variant.
-	$variant = version_compare( $version, '8.6', '>=' ) ? 'nts' : 'cli';
-
-	exec( 'docker build -q -t ' . escapeshellarg( $image ) . ' --build-arg ' . escapeshellarg( "PHP_VERSION={$version}" ) . ' --build-arg ' . escapeshellarg( "PHP_VARIANT={$variant}" ) . ' ' . escapeshellarg( __DIR__ . '/docker' ) . ' 2>&1', $output, $exit_code );
+	exec( 'docker build -q -t ' . escapeshellarg( $image ) . ' --build-arg ' . escapeshellarg( "PHP_VERSION={$version}" ) . ' ' . escapeshellarg( __DIR__ . '/docker' ) . ' 2>&1', $output, $exit_code );
 
 	if ( 0 !== $exit_code ) {
 		fwrite( STDERR, "Warning: Could not build the Docker image for PHP {$version}:\n" . implode( "\n", array_slice( $output, -5 ) ) . "\n" );
