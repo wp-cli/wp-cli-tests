@@ -696,8 +696,17 @@ Feature: Test that WP-CLI Behat steps work as expected
     Then the {PLUGIN_DIR}/akismet directory should exist
     And the {THEME_DIR} directory should exist
 
-  # Skipped on Windows because WordPress mixes path separators in these paths there.
-  @skip-windows
+  Scenario: Create a file at an absolute path
+    Given a WP installation
+    And a {PLUGIN_DIR}/hello-absolute/readme.txt file:
+      """
+      === Hello ===
+      """
+    Then the {PLUGIN_DIR}/hello-absolute/readme.txt file should contain:
+      """
+      === Hello ===
+      """
+
   Scenario: Plugin and theme directory variables match the WordPress constants
     Given a WP installation
     When I run `wp eval 'echo WP_PLUGIN_DIR;'`
@@ -712,7 +721,8 @@ Feature: Test that WP-CLI Behat steps work as expected
       {THEME_DIR}
       """
 
-  # Skipped on Windows because WordPress mixes path separators in these paths there.
+  # Skipped on Windows because the constants of a custom wp-content directory are built from __DIR__
+  # there, with other path separators than those built from ABSPATH.
   @skip-windows
   Scenario: Plugin and theme directory variables follow a custom wp-content directory
     Given a WP installation

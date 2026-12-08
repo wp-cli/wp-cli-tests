@@ -124,12 +124,26 @@ trait GivenStepDefinitions {
 	 */
 	#[Given( '/^an? ("[^"]+"|[^\s]+) (file|cache file):$/' )]
 	public function given_a_specific_file( $path, $type, PyStringNode $content ): void {
-		$path      = trim( $this->replace_variables( (string) $path ), '"' );
-		$content   = $this->replace_variables( (string) $content ) . "\n";
-		$full_path = 'cache file' === $type
-			? $this->variables['SUITE_CACHE_DIR'] . "/$path"
-			: $this->variables['RUN_DIR'] . "/$path";
-		$dir       = dirname( $full_path );
+		// An undefined variable would turn into an empty string, and could make the path absolute.
+		if ( preg_match_all( '/\{([A-Z_][A-Z_0-9]*)\}/', (string) $path, $matches ) ) {
+			foreach ( $matches[1] as $key ) {
+				if ( ! array_key_exists( $key, $this->variables ) ) {
+					throw new RuntimeException( "The {{$key}} variable in the file path is not defined." );
+				}
+			}
+		}
+
+		$path    = trim( $this->replace_variables( (string) $path ), '"' );
+		$content = $this->replace_variables( (string) $content ) . "\n";
+		if ( 'cache file' === $type ) {
+			$full_path = $this->variables['SUITE_CACHE_DIR'] . "/$path";
+		} elseif ( Path::is_absolute( $path ) ) {
+			// Such as {PLUGIN_DIR}/readme.txt.
+			$full_path = $path;
+		} else {
+			$full_path = $this->variables['RUN_DIR'] . "/$path";
+		}
+		$dir = dirname( $full_path );
 		if ( ! file_exists( $dir ) ) {
 			mkdir( $dir, 0777, true /*recursive*/ );
 		}
