@@ -124,6 +124,15 @@ trait GivenStepDefinitions {
 	 */
 	#[Given( '/^an? ("[^"]+"|[^\s]+) (file|cache file):$/' )]
 	public function given_a_specific_file( $path, $type, PyStringNode $content ): void {
+		// An undefined variable would turn into an empty string, and could make the path absolute.
+		if ( preg_match_all( '/\{([A-Z_][A-Z_0-9]*)\}/', (string) $path, $matches ) ) {
+			foreach ( $matches[1] as $key ) {
+				if ( ! array_key_exists( $key, $this->variables ) ) {
+					throw new RuntimeException( "The {{$key}} variable in the file path is not defined." );
+				}
+			}
+		}
+
 		$path    = trim( $this->replace_variables( (string) $path ), '"' );
 		$content = $this->replace_variables( (string) $content ) . "\n";
 		if ( 'cache file' === $type ) {
