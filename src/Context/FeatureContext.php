@@ -2188,7 +2188,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		self::copy_dir( self::$cache_dir, $dest_dir );
 
 		if ( ! $subdir ) {
-			$this->set_content_dir_variables( $dest_dir . '/wp-content' );
+			$this->set_content_dir_variables( self::as_abspath_path( $dest_dir ) . '/wp-content' );
 		}
 
 		if ( ! is_dir( $dest_dir . '/wp-content/mu-plugins' ) ) {
@@ -2544,7 +2544,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 
 		$this->proc( 'wp core install', $install_args )->run_check();
 
-		$this->set_content_dir_variables( $this->variables['RUN_DIR'] . '/WordPress/wp-content' );
+		$this->set_content_dir_variables( self::as_abspath_path( $this->variables['RUN_DIR'] . '/WordPress' ) . '/wp-content' );
 	}
 
 	/**
@@ -2558,6 +2558,23 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 	public function set_content_dir_variables( $content_dir, $plugin_dir = '' ): void {
 		$this->variables['PLUGIN_DIR'] = $plugin_dir ?: $content_dir . '/plugins';
 		$this->variables['THEME_DIR']  = $content_dir . '/themes';
+	}
+
+	/**
+	 * Write a path in the WordPress root the way WordPress reports it, as it builds its paths from ABSPATH.
+	 *
+	 * On Windows, WP-CLI defines ABSPATH with forward slashes, apart from the backslash after the drive
+	 * letter, for example as D:\Temp/wp-cli-test-run-1/.
+	 *
+	 * @param string $path
+	 * @return string
+	 */
+	private static function as_abspath_path( $path ) {
+		if ( ! Utils\is_windows() ) {
+			return $path;
+		}
+
+		return (string) preg_replace( '#^([A-Z]):/#i', '$1:\\\\', Path::normalize( $path ) );
 	}
 
 	public function composer_add_wp_cli_local_repository(): void {
