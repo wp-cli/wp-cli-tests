@@ -1,7 +1,11 @@
 # Image for running the Behat scenarios of a WP-CLI package in throwaway containers.
 # Its PHP version has to match the one the package's Composer dependencies were installed for.
+# From PHP 8.6 on, the cli variant of the official images is a thread-safe (ZTS) build, and the
+# non-thread-safe one, as setup-php installs on the GitHub runners, is the nts variant. They differ in
+# behavior: in ZTS builds, chdir() does not reach processes started with proc_open() without a cwd.
 ARG PHP_VERSION=8.3
-FROM php:${PHP_VERSION}-cli
+ARG PHP_VARIANT=cli
+FROM php:${PHP_VERSION}-${PHP_VARIANT}
 
 # The MariaDB client of Debian 10 cannot log in to MySQL 8 with every authentication method it
 # offers for unknown users, so the image of PHP 7.2 gets a newer one from MariaDB.
