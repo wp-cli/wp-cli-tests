@@ -124,8 +124,8 @@ trait GivenStepDefinitions {
 	 */
 	#[Given( '/^an? ("[^"]+"|[^\s]+) (file|cache file):$/' )]
 	public function given_a_specific_file( $path, $type, PyStringNode $content ): void {
-		$path      = trim( $this->replace_variables( (string) $path ), '"' );
-		$content   = $this->replace_variables( (string) $content ) . "\n";
+		$path    = trim( $this->replace_variables( (string) $path ), '"' );
+		$content = $this->replace_variables( (string) $content ) . "\n";
 		if ( 'cache file' === $type ) {
 			$full_path = $this->variables['SUITE_CACHE_DIR'] . "/$path";
 		} elseif ( Path::is_absolute( $path ) ) {
