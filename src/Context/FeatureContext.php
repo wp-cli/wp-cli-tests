@@ -809,6 +809,33 @@ class FeatureContext implements Context, LegacyAnnotations {
 	}
 
 	/**
+	 * Install the SQLite object cache plugin and its drop-in into a wp-content directory.
+	 *
+	 * Since version 1.7.0, the drop-in derives its cache file name from AUTH_KEY and AUTH_SALT,
+	 * which leads to a fatal error when they are not defined. Test installs are usually created
+	 * with `--skip-salts` or use a custom wp-config.php, so provide a fallback salt in that case.
+	 *
+	 * @param string $wp_content_dir Path to the wp-content directory.
+	 */
+	private static function install_sqlite_object_cache( $wp_content_dir ): void {
+		self::copy_dir( self::$sqlite_object_cache_dir, $wp_content_dir . '/mu-plugins' );
+
+		$drop_in = (string) file_get_contents( $wp_content_dir . '/mu-plugins/sqlite-object-cache/assets/drop-in/object-cache.php' );
+
+		$fallback_salt = <<<'PHP'
+<?php
+// Added by wp-cli-tests: the drop-in requires AUTH_KEY and AUTH_SALT unless a cache salt is defined.
+if ( ! defined( 'WP_SQLITE_OBJECT_CACHE_SALT' ) && ! defined( 'WP_CACHE_KEY_SALT' ) && ( ! defined( 'AUTH_KEY' ) || ! defined( 'AUTH_SALT' ) ) ) {
+	define( 'WP_SQLITE_OBJECT_CACHE_SALT', 'wp-cli-tests' );
+}
+?>
+PHP;
+
+		file_put_contents( $wp_content_dir . '/object-cache.php', $fallback_salt . $drop_in );
+		file_put_contents( $wp_content_dir . '/mu-plugins/sqlite-object-cache.php', "<?php\nrequire_once __DIR__ . '/sqlite-object-cache/sqlite-object-cache.php';\n" );
+	}
+
+	/**
 	 * Download the SQLite object cache plugin.
 	 *
 	 * @param string $dir
@@ -2207,9 +2234,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		}
 
 		if ( 'sqlite' === getenv( 'WP_CLI_TEST_OBJECT_CACHE' ) ) {
-			self::copy_dir( self::$sqlite_object_cache_dir, $dest_dir . '/wp-content/mu-plugins' );
-			copy( $dest_dir . '/wp-content/mu-plugins/sqlite-object-cache/assets/drop-in/object-cache.php', $dest_dir . '/wp-content/object-cache.php' );
-			file_put_contents( $dest_dir . '/wp-content/mu-plugins/sqlite-object-cache.php', "<?php\nrequire_once __DIR__ . '/sqlite-object-cache/sqlite-object-cache.php';\n" );
+			self::install_sqlite_object_cache( $dest_dir . '/wp-content' );
 		}
 	}
 
@@ -2537,9 +2562,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		}
 
 		if ( 'sqlite' === getenv( 'WP_CLI_TEST_OBJECT_CACHE' ) ) {
-			self::copy_dir( self::$sqlite_object_cache_dir, $this->variables['RUN_DIR'] . '/WordPress/wp-content/mu-plugins' );
-			copy( $this->variables['RUN_DIR'] . '/WordPress/wp-content/mu-plugins/sqlite-object-cache/assets/drop-in/object-cache.php', $this->variables['RUN_DIR'] . '/WordPress/wp-content/object-cache.php' );
-			file_put_contents( $this->variables['RUN_DIR'] . '/WordPress/wp-content/mu-plugins/sqlite-object-cache.php', "<?php\nrequire_once __DIR__ . '/sqlite-object-cache/sqlite-object-cache.php';\n" );
+			self::install_sqlite_object_cache( $this->variables['RUN_DIR'] . '/WordPress/wp-content' );
 		}
 
 		$this->proc( 'wp core install', $install_args )->run_check();
