@@ -130,6 +130,23 @@ Feature: Test that WP-CLI loads.
       true
       """
 
+  @require-object-cache
+  Scenario: Object cache works without salts in wp-config.php
+    Given a WP install
+
+    When I run `wp eval 'var_export( defined( "AUTH_KEY" ) || defined( "AUTH_SALT" ) );'`
+    Then STDOUT should be:
+      """
+      false
+      """
+
+    When I run `wp eval 'wp_cache_set( "wp_cli_test_key", "wp_cli_test_value" ); echo wp_cache_get( "wp_cli_test_key" );'`
+    Then STDOUT should be:
+      """
+      wp_cli_test_value
+      """
+    And STDERR should be empty
+
   @require-sqlite
   Scenario: Custom wp-content directory
     Given a WP install
