@@ -131,13 +131,42 @@ Feature: Test that WP-CLI loads.
       """
 
   @require-object-cache
-  Scenario: Object cache works without salts in wp-config.php
+  Scenario: Object cache works with a custom wp-config.php without salts
     Given a WP install
+    And a wp-config.php file:
+      """
+      <?php
+      define( 'DB_NAME', '{DB_NAME}' );
+      define( 'DB_USER', '{DB_USER}' );
+      define( 'DB_PASSWORD', '{DB_PASSWORD}' );
+      define( 'DB_HOST', '{DB_HOST}' );
+      define( 'DB_CHARSET', 'utf8' );
+      define( 'DB_COLLATE', '' );
+      $table_prefix = 'wp_';
 
-    When I run `wp eval 'var_export( defined( "AUTH_KEY" ) || defined( "AUTH_SALT" ) );'`
+      require_once ABSPATH . 'wp-settings.php';
+      """
+
+    When I run `wp eval 'var_export( [ defined( "AUTH_KEY" ), defined( "AUTH_SALT" ), defined( "WP_CACHE_KEY_SALT" ) ] );'`
     Then STDOUT should be:
       """
-      false
+      array (
+        0 => false,
+        1 => false,
+        2 => false,
+      )
+      """
+
+    When I run `wp eval 'echo WP_SQLITE_OBJECT_CACHE_SALT;'`
+    Then STDOUT should be:
+      """
+      wp-cli-tests
+      """
+
+    When I run `wp eval 'var_export( wp_using_ext_object_cache() );'`
+    Then STDOUT should be:
+      """
+      true
       """
 
     When I run `wp eval 'wp_cache_set( "wp_cli_test_key", "wp_cli_test_value" ); echo wp_cache_get( "wp_cli_test_key" );'`
