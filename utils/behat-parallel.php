@@ -283,6 +283,49 @@ function wp_cli_tests_estimate_scenario_cost( array $steps ) {
 }
 
 /**
+ * Recursively discover `.feature` files beneath `$features_folder`, skipping vendor/VCS trees.
+ *
+ * @param string $features_folder Root directory to search.
+ * @return array<string> Sorted relative paths to `.feature` files.
+ */
+function wp_cli_tests_find_feature_files( $features_folder ) {
+	$root = rtrim( (string) $features_folder, '/\\' );
+	if ( '' === $root || ! is_dir( $root ) ) {
+		return [];
+	}
+
+	$dir_iterator = new \RecursiveDirectoryIterator( $root, \FilesystemIterator::SKIP_DOTS );
+	$filter       = new \RecursiveCallbackFilterIterator(
+		$dir_iterator,
+		static function ( \SplFileInfo $current ) {
+			if ( $current->isLink() ) {
+				return false;
+			}
+			if ( $current->isDir() ) {
+				$name = $current->getFilename();
+				return ! in_array( $name, [ '.git', 'vendor', 'node_modules' ], true );
+			}
+			return '.feature' === substr( $current->getFilename(), -8 );
+		}
+	);
+
+	$files    = [];
+	$iterator = new \RecursiveIteratorIterator( $filter );
+	foreach ( $iterator as $file ) {
+		/** @var \SplFileInfo $file */
+		$path = str_replace( '\\', '/', $file->getPathname() );
+		if ( 0 === strpos( $path, './' ) ) {
+			$path = substr( $path, 2 );
+		}
+		$files[] = $path;
+	}
+
+	sort( $files );
+
+	return $files;
+}
+
+/**
  * Collect the scenarios to run, with their expected cost and whether they need the first worker.
  *
  * @param string               $features_folder
@@ -305,8 +348,7 @@ function wp_cli_tests_collect_scenarios( $features_folder, $tags ) {
 		&& ! file_exists( 'vendor/wp-cli/wp-cli-bundle/utils/make-phar.php' )
 		&& file_exists( 'utils/make-phar.php' );
 
-	$files = glob( $features_folder . '/*.feature' );
-	sort( $files );
+	$files = wp_cli_tests_find_feature_files( $features_folder );
 
 	foreach ( $files as $file ) {
 		$feature = $parser->parse( (string) file_get_contents( $file ), (string) realpath( $file ) );
@@ -823,20 +865,24 @@ function wp_cli_tests_run_worker( $config_file, $worker_index ) {
 	$state_file        = "{$run_dir}/worker-{$worker_index}.state.json";
 	$chunk_output_file = "{$run_dir}/worker-{$worker_index}-chunk.out";
 
-	$exit_code    = 0;
-	$chunks_run   = 0;
-	$ran_paths    = [];
-	$failed_paths = [];
+	$exit_code       = 0;
+	$chunks_run      = 0;
+	$executed_chunks = 0;
+	$empty_chunks    = 0;
+	$ran_paths       = [];
+	$failed_paths    = [];
 
-	$write_state = static function () use ( $state_file, &$chunks_run, &$ran_paths, &$failed_paths ) {
+	$write_state = static function () use ( $state_file, &$chunks_run, &$executed_chunks, &$empty_chunks, &$ran_paths, &$failed_paths ) {
 		file_put_contents(
 			$state_file,
 			(string) json_encode(
 				[
-					'scenarios' => count( $ran_paths ),
-					'chunks'    => $chunks_run,
-					'ran'       => $ran_paths,
-					'failed'    => array_values( array_unique( $failed_paths ) ),
+					'scenarios'       => count( $ran_paths ),
+					'chunks'          => $chunks_run,
+					'executed_chunks' => $executed_chunks,
+					'empty_chunks'    => $empty_chunks,
+					'ran'             => $ran_paths,
+					'failed'          => array_values( array_unique( $failed_paths ) ),
 				]
 			)
 		);
@@ -853,6 +899,8 @@ function wp_cli_tests_run_worker( $config_file, $worker_index ) {
 		$chunk_output_file,
 		&$exit_code,
 		&$chunks_run,
+		&$executed_chunks,
+		&$empty_chunks,
 		&$ran_paths,
 		&$failed_paths,
 		$write_state
@@ -868,7 +916,9 @@ function wp_cli_tests_run_worker( $config_file, $worker_index ) {
 
 		if ( 0 !== $chunk_code && $allow_empty_chunks && wp_cli_tests_is_filtered_empty_chunk( $result['output'], $scenario_file ) ) {
 			$chunk_code = 0;
+			++$empty_chunks;
 		} else {
+			++$executed_chunks;
 			if ( $chunks_run > 0 && '' !== $result['output'] ) {
 				echo "\n";
 			}
@@ -1798,10 +1848,12 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 		];
 	}
 
-	$exit_code       = 0;
-	$failed          = [];
-	$completed_paths = [];
-	$pending         = $procs;
+	$exit_code             = 0;
+	$failed                = [];
+	$completed_paths       = [];
+	$total_executed_chunks = 0;
+	$total_empty_chunks    = 0;
+	$pending               = $procs;
 
 	while ( $pending ) {
 		foreach ( $pending as $index => $worker ) {
@@ -1818,11 +1870,13 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 			$exit_code = max( $exit_code, $code < 0 ? 1 : $code );
 			$output    = is_file( $worker['output'] ) ? (string) file_get_contents( $worker['output'] ) : '';
 
-			$state          = is_file( $worker['state'] ) ? json_decode( (string) file_get_contents( $worker['state'] ), true ) : null;
-			$scenario_count = is_array( $state ) && isset( $state['scenarios'] ) ? (int) $state['scenarios'] : 0;
-			$chunk_count    = is_array( $state ) && isset( $state['chunks'] ) ? (int) $state['chunks'] : 0;
-			$worker_ran     = is_array( $state ) && isset( $state['ran'] ) && is_array( $state['ran'] ) ? $state['ran'] : [];
-			$worker_failed  = is_array( $state ) && isset( $state['failed'] ) && is_array( $state['failed'] ) ? $state['failed'] : [];
+			$state                  = is_file( $worker['state'] ) ? json_decode( (string) file_get_contents( $worker['state'] ), true ) : null;
+			$scenario_count         = is_array( $state ) && isset( $state['scenarios'] ) ? (int) $state['scenarios'] : 0;
+			$chunk_count            = is_array( $state ) && isset( $state['chunks'] ) ? (int) $state['chunks'] : 0;
+			$total_executed_chunks += is_array( $state ) && isset( $state['executed_chunks'] ) ? (int) $state['executed_chunks'] : 0;
+			$total_empty_chunks    += is_array( $state ) && isset( $state['empty_chunks'] ) ? (int) $state['empty_chunks'] : 0;
+			$worker_ran             = is_array( $state ) && isset( $state['ran'] ) && is_array( $state['ran'] ) ? $state['ran'] : [];
+			$worker_failed          = is_array( $state ) && isset( $state['failed'] ) && is_array( $state['failed'] ) ? $state['failed'] : [];
 
 			$completed_paths = array_merge( $completed_paths, $worker_ran );
 
@@ -1873,6 +1927,12 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 
 	if ( count( $completed_paths ) !== count( array_unique( $completed_paths ) ) ) {
 		fwrite( STDERR, "Error: Duplicate scenario executions detected across parallel workers.\n" );
+		$exit_code = max( $exit_code, 1 );
+	}
+
+	// Under --strict, if every chunk in an unsharded run was filtered out, fail just like Behat does.
+	if ( 0 === $total_executed_chunks && $total_empty_chunks > 0 && null === $shard && in_array( '--strict', $all_args, true ) ) {
+		fwrite( STDERR, "Error: No scenarios matched active filters under --strict.\n" );
 		$exit_code = max( $exit_code, 1 );
 	}
 

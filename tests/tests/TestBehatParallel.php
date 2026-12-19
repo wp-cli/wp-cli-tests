@@ -820,7 +820,31 @@ PHP
 			);
 			$this->assertSame( 0, $localized['exit_code'], $localized['output'] );
 			$this->assertStringNotContainsString( 'No specifications found', $localized['output'] );
+
+			// Under --strict, when EVERY chunk in an unsharded run is filtered out, the run must still fail.
+			$all_filtered = $this->run_parallel(
+				4,
+				[ '--strict', '--lang=fr', '--tag-expression=@does-not-exist' ]
+			);
+			$this->assertNotSame( 0, $all_filtered['exit_code'], 'All-empty unsharded --strict run must fail: ' . $all_filtered['output'] );
 		}
+	}
+
+	public function test_mixed_top_level_and_nested_features_are_all_discovered_and_run(): void {
+		// One passing top-level scenario (empty steps so --strict passes) plus one failing nested scenario.
+		file_put_contents(
+			$this->temp_dir . '/features/top.feature',
+			"Feature: Top level\n\n  Scenario: Top passing\n"
+		);
+		mkdir( $this->temp_dir . '/features/nested', 0777, true );
+		file_put_contents(
+			$this->temp_dir . '/features/nested/deep.feature',
+			"Feature: Nested\n\n  Scenario: Nested failing\n    Given an undefined step\n"
+		);
+
+		$result = $this->run_parallel( 4, [ '--strict' ] );
+		$this->assertNotSame( 0, $result['exit_code'], 'Mixed top-level and nested features must not skip failing nested scenarios: ' . $result['output'] );
+		$this->assertStringContainsString( 'Running 2 scenarios', $result['output'] );
 	}
 
 	public function test_empty_nonrecursive_discovery_defers_to_behat_instead_of_silently_passing(): void {
