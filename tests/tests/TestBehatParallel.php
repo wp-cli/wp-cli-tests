@@ -33,6 +33,7 @@ class TestBehatParallel extends TestCase {
 
 		$this->temp_dir = Utils\get_temp_dir() . uniqid( 'wp-cli-test-behat-parallel-', true );
 		mkdir( $this->temp_dir . '/features', 0777, true );
+		mkdir( $this->temp_dir . '/tmp', 0777, true );
 		file_put_contents( $this->temp_dir . '/behat.yml', "default:\n  suites:\n    default:\n      contexts: []\n" );
 
 		// The runner loads the Gherkin parser and Behat from the project it runs in.
@@ -404,16 +405,21 @@ class TestBehatParallel extends TestCase {
 	}
 
 	public function test_claim_next_chunk_is_atomic_across_concurrent_processes(): void {
-		$cursor_file  = $this->temp_dir . '/queue.cursor';
+		$cursor_file  = $this->temp_dir . '/queue.journal';
 		$total_chunks = 60;
-		file_put_contents( $cursor_file, "0\n" );
+		file_put_contents( $cursor_file, '' );
 
 		$runner = dirname( dirname( __DIR__ ) ) . '/utils/behat-parallel.php';
 		$code   = 'define( "WP_CLI_TESTS_BEHAT_PARALLEL_LIBRARY", true );'
 			. 'require ' . var_export( $runner, true ) . ';'
 			. '$claimed = [];'
-			. '$id = wp_cli_tests_claim_next_chunk( $argv[1], (int) $argv[2] );'
-			. 'while ( null !== $id ) { $claimed[] = $id; usleep( 500 ); $id = wp_cli_tests_claim_next_chunk( $argv[1], (int) $argv[2] ); }'
+			. 'while ( true ) {'
+			. '  $id = wp_cli_tests_claim_next_chunk( $argv[1], (int) $argv[2] );'
+			. '  if ( null === $id ) { break; }'
+			. '  if ( false === $id ) { exit( 2 ); }'
+			. '  $claimed[] = $id;'
+			. '  usleep( 500 );'
+			. '}'
 			. 'echo implode( ",", $claimed );';
 
 		$procs = [];
@@ -442,6 +448,37 @@ class TestBehatParallel extends TestCase {
 		sort( $all_claimed );
 		$this->assertSame( range( 0, $total_chunks - 1 ), $all_claimed );
 		$this->assertNull( wp_cli_tests_claim_next_chunk( $cursor_file, $total_chunks ) );
+		$this->assertSame( implode( "\n", range( 0, $total_chunks - 1 ) ) . "\n", (string) file_get_contents( $cursor_file ) );
+	}
+
+	public function test_claim_next_chunk_distinguishes_errors_from_exhaustion(): void {
+		// Non-existent parent directory causes fopen() failure -> false (not null).
+		$missing_path = $this->temp_dir . '/does-not-exist/queue.journal';
+		$this->assertFalse( wp_cli_tests_claim_next_chunk( $missing_path, 3 ) );
+
+		// Corrupt non-integer content -> false.
+		$corrupt = $this->temp_dir . '/corrupt.journal';
+		file_put_contents( $corrupt, "0\ngarbage\n" );
+		$this->assertFalse( wp_cli_tests_claim_next_chunk( $corrupt, 5 ) );
+
+		// Truncated entry missing trailing newline -> false.
+		$unterminated = $this->temp_dir . '/unterminated.journal';
+		file_put_contents( $unterminated, "0\n1" );
+		$this->assertFalse( wp_cli_tests_claim_next_chunk( $unterminated, 5 ) );
+
+		// Out-of-sequence journal entry -> false.
+		$out_of_order = $this->temp_dir . '/out-of-order.journal';
+		file_put_contents( $out_of_order, "0\n2\n" );
+		$this->assertFalse( wp_cli_tests_claim_next_chunk( $out_of_order, 5 ) );
+
+		// Valid empty journal claims 0, 1, 2 in append-only order, then returns null on exhaustion.
+		$valid = $this->temp_dir . '/valid.journal';
+		file_put_contents( $valid, '' );
+		$this->assertSame( 0, wp_cli_tests_claim_next_chunk( $valid, 3 ) );
+		$this->assertSame( 1, wp_cli_tests_claim_next_chunk( $valid, 3 ) );
+		$this->assertSame( 2, wp_cli_tests_claim_next_chunk( $valid, 3 ) );
+		$this->assertNull( wp_cli_tests_claim_next_chunk( $valid, 3 ) );
+		$this->assertSame( "0\n1\n2\n", (string) file_get_contents( $valid ) );
 	}
 
 	public function test_parallel_work_stealing_runs_every_scenario_once_and_keeps_shared_on_worker_zero(): void {
@@ -473,22 +510,23 @@ class TestBehatParallel extends TestCase {
 		$shared_expected = array_slice( $expected, -2 );
 		sort( $expected );
 
-		$result = $this->run_parallel( 3 );
+		$result = $this->run_parallel( 3, [ '--format=pretty' ] );
 		$this->assertSame( 0, $result['exit_code'], $result['output'] );
 		$this->assertStringContainsString( 'Running 15 scenarios in 3 parallel workers', $result['output'] );
 
-		$base_dir = $this->get_base_dir();
-		$ran      = [];
-		$worker0  = [];
-		for ( $i = 0; $i < 3; $i++ ) {
-			$state_file = "{$base_dir}/worker-{$i}.state.json";
-			$this->assertFileExists( $state_file );
-			$state = json_decode( (string) file_get_contents( $state_file ), true );
-			$this->assertIsArray( $state );
-			$this->assertIsArray( $state['ran'] );
-			$ran = array_merge( $ran, $state['ran'] );
-			if ( 0 === $i ) {
-				$worker0 = $state['ran'];
+		// Parse each worker's executed scenario paths from Behat's pretty output sections.
+		$sections = preg_split( '/^--- Worker (\d+) \(/m', $result['output'], -1, PREG_SPLIT_DELIM_CAPTURE );
+		$this->assertIsArray( $sections );
+
+		$ran           = [];
+		$worker0       = [];
+		$section_count = count( $sections );
+		for ( $i = 1; $i + 1 < $section_count; $i += 2 ) {
+			$worker_id = (int) $sections[ $i ];
+			preg_match_all( '/#\s*(features\/parallel\.feature:\d+)/', $sections[ $i + 1 ], $matches );
+			$ran = array_merge( $ran, $matches[1] );
+			if ( 0 === $worker_id ) {
+				$worker0 = $matches[1];
 			}
 		}
 
@@ -498,6 +536,10 @@ class TestBehatParallel extends TestCase {
 		foreach ( $shared_expected as $shared_path ) {
 			$this->assertContains( $shared_path, $worker0, 'Shared scenarios must execute on worker 0.' );
 		}
+
+		// Per-run temporary directory is cleaned up after the run finishes.
+		$leftover_runs = glob( $this->get_base_dir() . '/run-*' );
+		$this->assertSame( [], is_array( $leftover_runs ) ? $leftover_runs : [] );
 	}
 
 	public function test_worker_gives_each_chunk_a_unique_coverage_id_and_records_failures(): void {
@@ -514,8 +556,8 @@ class TestBehatParallel extends TestCase {
 		file_put_contents( $chunk1_file, "features/fail.feature:3\nfeatures/fail.feature:10\n" );
 		file_put_contents( $chunk2_file, "features/crash.feature:3\nfeatures/crash.feature:12\n" );
 
-		$cursor_file = "{$work_dir}/queue.cursor";
-		file_put_contents( $cursor_file, "0\n" );
+		$cursor_file = "{$work_dir}/queue.journal";
+		file_put_contents( $cursor_file, '' );
 
 		$coverage_log = "{$work_dir}/coverage-ids.log";
 		$mock_behat   = "{$work_dir}/mock-behat.php";
@@ -547,6 +589,7 @@ PHP
 			(string) json_encode(
 				[
 					'base_dir'        => $work_dir,
+					'run_dir'         => $work_dir,
 					'cursor_file'     => $cursor_file,
 					'chunks'          => [ $chunk0_file, $chunk1_file, $chunk2_file ],
 					'shared_file'     => $shared_file,
@@ -585,6 +628,201 @@ PHP
 			],
 			$state['failed']
 		);
+	}
+
+	public function test_worker_fails_on_queue_error_and_missing_chunk(): void {
+		$work_dir = $this->temp_dir . '/worker-error-test';
+		mkdir( $work_dir, 0777, true );
+
+		// Corrupt claim journal must cause the worker to exit non-zero instead of treating it as empty.
+		$corrupt_journal = "{$work_dir}/corrupt.journal";
+		file_put_contents( $corrupt_journal, "not-a-number\n" );
+		$chunk0 = "{$work_dir}/chunk-0.scenarios";
+		file_put_contents( $chunk0, "features/a.feature:3\n" );
+
+		$config_corrupt = "{$work_dir}/config-corrupt.json";
+		file_put_contents(
+			$config_corrupt,
+			(string) json_encode(
+				[
+					'run_dir'         => $work_dir,
+					'cursor_file'     => $corrupt_journal,
+					'chunks'          => [ $chunk0 ],
+					'shared_file'     => null,
+					'command_prefix'  => [ PHP_BINARY, '-r', 'exit(0);' ],
+					'coverage_prefix' => '',
+				]
+			)
+		);
+
+		$this->assertSame( 1, wp_cli_tests_run_worker( $config_corrupt, 0 ) );
+
+		// Missing chunk file must also fail instead of silently skipping.
+		$valid_journal = "{$work_dir}/valid.journal";
+		file_put_contents( $valid_journal, '' );
+		$config_missing = "{$work_dir}/config-missing.json";
+		file_put_contents(
+			$config_missing,
+			(string) json_encode(
+				[
+					'run_dir'         => $work_dir,
+					'cursor_file'     => $valid_journal,
+					'chunks'          => [ "{$work_dir}/does-not-exist.scenarios" ],
+					'shared_file'     => null,
+					'command_prefix'  => [ PHP_BINARY, '-r', 'exit(0);' ],
+					'coverage_prefix' => '',
+				]
+			)
+		);
+
+		$this->assertSame( 1, wp_cli_tests_run_worker( $config_missing, 1 ) );
+	}
+
+	public function test_worker_allows_filtered_empty_chunk_only_when_enabled(): void {
+		$work_dir = $this->temp_dir . '/worker-empty-chunk';
+		mkdir( $work_dir, 0777, true );
+
+		$chunk0 = "{$work_dir}/chunk-0.scenarios";
+		file_put_contents( $chunk0, "features/filtered.feature:3\n" );
+
+		$mock_empty = "{$work_dir}/mock-empty-behat.php";
+		file_put_contents(
+			$mock_empty,
+			<<<'PHP'
+<?php
+echo "No scenarios\nNo steps\n0m0.01s\nNo specifications found at path(s) `{$argv[1]}`.\n";
+exit( 1 );
+PHP
+		);
+
+		// When allow_empty_chunks is true (e.g. Docker container-side tag filter), exit 0 and mark paths processed.
+		$journal_allowed = "{$work_dir}/allowed.journal";
+		file_put_contents( $journal_allowed, '' );
+		$config_allowed = "{$work_dir}/config-allowed.json";
+		file_put_contents(
+			$config_allowed,
+			(string) json_encode(
+				[
+					'run_dir'            => $work_dir,
+					'cursor_file'        => $journal_allowed,
+					'chunks'             => [ $chunk0 ],
+					'shared_file'        => null,
+					'command_prefix'     => [ PHP_BINARY, $mock_empty ],
+					'coverage_prefix'    => '',
+					'allow_empty_chunks' => true,
+				]
+			)
+		);
+
+		ob_start();
+		$allowed_code = wp_cli_tests_run_worker( $config_allowed, 0 );
+		ob_end_clean();
+
+		$this->assertSame( 0, $allowed_code );
+		$allowed_state = json_decode( (string) file_get_contents( "{$work_dir}/worker-0.state.json" ), true );
+		$this->assertIsArray( $allowed_state );
+		$this->assertSame( [ 'features/filtered.feature:3' ], $allowed_state['ran'] );
+		$this->assertSame( [], $allowed_state['failed'] );
+
+		// When allow_empty_chunks is false (unfiltered run), the same error must fail and record failures.
+		$journal_strict = "{$work_dir}/strict.journal";
+		file_put_contents( $journal_strict, '' );
+		$config_strict = "{$work_dir}/config-strict.json";
+		file_put_contents(
+			$config_strict,
+			(string) json_encode(
+				[
+					'run_dir'            => $work_dir,
+					'cursor_file'        => $journal_strict,
+					'chunks'             => [ $chunk0 ],
+					'shared_file'        => null,
+					'command_prefix'     => [ PHP_BINARY, $mock_empty ],
+					'coverage_prefix'    => '',
+					'allow_empty_chunks' => false,
+				]
+			)
+		);
+
+		ob_start();
+		$strict_code = wp_cli_tests_run_worker( $config_strict, 1 );
+		ob_end_clean();
+
+		$this->assertSame( 1, $strict_code );
+		$strict_state = json_decode( (string) file_get_contents( "{$work_dir}/worker-1.state.json" ), true );
+		$this->assertIsArray( $strict_state );
+		$this->assertSame( [ 'features/filtered.feature:3' ], $strict_state['failed'] );
+	}
+
+	public function test_parallel_filtered_tags_run_cleanly_for_equals_and_space_forms(): void {
+		$contents = "Feature: Filtered\n";
+		for ( $i = 1; $i <= 4; $i++ ) {
+			$contents .= "\n  @require-sqlite\n  Scenario: SQLite {$i}\n    Given an empty directory\n";
+		}
+		for ( $i = 1; $i <= 8; $i++ ) {
+			$contents .= "\n  Scenario: Other {$i}\n    Given an empty directory\n";
+		}
+		file_put_contents( $this->temp_dir . '/features/filtered.feature', $contents );
+
+		foreach ( [ [ '--tags=@require-sqlite' ], [ '--tags', '@require-sqlite' ] ] as $tag_args ) {
+			$result = $this->run_parallel( 4, $tag_args );
+			$this->assertSame( 0, $result['exit_code'], $result['output'] );
+			$this->assertStringContainsString( 'Running 4 scenarios in 4 parallel workers (4 chunks).', $result['output'] );
+			$this->assertStringNotContainsString( 'No specifications found', $result['output'] );
+		}
+	}
+
+	public function test_all_shared_parallel_run_uses_worker_zero_and_records_failures(): void {
+		$this->write_feature(
+			'shared-only.feature',
+			[
+				'Shared one' => [ 'Given an empty directory', 'And a PHP built-in web server' ],
+				'Shared two' => [ 'Given an empty directory', 'When I run `ls /tmp/`' ],
+			]
+		);
+
+		// Passing all-shared run flows through worker 0 (not bypassed).
+		$pass = $this->run_parallel( 4 );
+		$this->assertSame( 0, $pass['exit_code'], $pass['output'] );
+		$this->assertStringContainsString( 'Running 2 scenarios in 1 parallel worker (1 chunk).', $pass['output'] );
+		$this->assertStringContainsString( '--- Worker 0 (2 scenarios, 1 chunk,', $pass['output'] );
+
+		// Failing all-shared run (--strict fails on undefined steps in contexts: []) records failures in isolated TMPDIR.
+		$fail = $this->run_parallel( 4, [ '--strict' ] );
+		$this->assertNotSame( 0, $fail['exit_code'], $fail['output'] );
+
+		$failures_file = $this->temp_dir . '/tmp/wp-cli-test-parallel-failures.scenarios';
+		$this->assertFileExists( $failures_file );
+		$recorded = array_values( array_filter( explode( "\n", (string) file_get_contents( $failures_file ) ) ) );
+		sort( $recorded );
+		$this->assertSame(
+			[
+				'features/shared-only.feature:3',
+				'features/shared-only.feature:7',
+			],
+			$recorded
+		);
+	}
+
+	public function test_concurrent_parallel_runs_in_same_checkout_do_not_interfere(): void {
+		$scenarios = [];
+		for ( $i = 1; $i <= 10; $i++ ) {
+			$scenarios[ "Concurrent {$i}" ] = [ 'Given an empty directory' ];
+		}
+		$this->write_feature( 'concurrent.feature', $scenarios );
+
+		$run_a = $this->start_runner_process( 3, '', [] );
+		$run_b = $this->start_runner_process( 3, '', [] );
+
+		$result_a = $this->finish_runner_process( $run_a );
+		$result_b = $this->finish_runner_process( $run_b );
+
+		$this->assertSame( 0, $result_a['exit_code'], $result_a['output'] );
+		$this->assertSame( 0, $result_b['exit_code'], $result_b['output'] );
+		$this->assertStringContainsString( 'Running 10 scenarios in 3 parallel workers', $result_a['output'] );
+		$this->assertStringContainsString( 'Running 10 scenarios in 3 parallel workers', $result_b['output'] );
+
+		$leftover_runs = glob( $this->get_base_dir() . '/run-*' );
+		$this->assertSame( [], is_array( $leftover_runs ) ? $leftover_runs : [] );
 	}
 
 	public function test_docker_worker_command_uses_persistent_worker_loop(): void {
@@ -701,12 +939,36 @@ PHP
 	 * @return array{output: string, exit_code: int}
 	 */
 	private function run_runner( int $workers, string $shard, array $user_args = [] ): array {
-		$script  = dirname( dirname( __DIR__ ) ) . '/utils/behat-parallel.php';
-		$command = array_merge( [ PHP_BINARY, $script, (string) $workers, '--dry-run', '--format=progress', '--' ], $user_args );
+		return $this->finish_runner_process( $this->start_runner_process( $workers, $shard, $user_args ) );
+	}
 
-		$env = array_merge(
+	/**
+	 * Start utils/behat-parallel.php in the temporary project directory with an isolated TMPDIR.
+	 *
+	 * @param int      $workers   Number of parallel workers.
+	 * @param string   $shard     Value of WP_CLI_TEST_SHARD, or empty string for none.
+	 * @param string[] $user_args Arguments passed to run-behat-tests.
+	 * @return array{proc: resource, pipe: resource}
+	 */
+	private function start_runner_process( int $workers, string $shard, array $user_args = [] ): array {
+		$script      = dirname( dirname( __DIR__ ) ) . '/utils/behat-parallel.php';
+		$format_args = [ '--format=progress' ];
+		foreach ( $user_args as $arg ) {
+			if ( 0 === strpos( $arg, '--format' ) || '-f' === $arg ) {
+				$format_args = [];
+				break;
+			}
+		}
+
+		$command = array_merge( [ PHP_BINARY, $script, (string) $workers, '--dry-run' ], $format_args, [ '--' ], $user_args );
+
+		$isolated_tmp = $this->temp_dir . '/tmp';
+		$env          = array_merge(
 			getenv(),
 			[
+				'TMPDIR'                => $isolated_tmp,
+				'TEMP'                  => $isolated_tmp,
+				'TMP'                   => $isolated_tmp,
 				'WP_CLI_TEST_SHARD'     => $shard,
 				'WP_CLI_TEST_DOCKER'    => '0',
 				'BEHAT_FEATURES_FOLDER' => 'features',
@@ -740,12 +1002,25 @@ PHP
 		);
 		$this->assertIsResource( $process );
 
-		$output = (string) stream_get_contents( $pipes[1] );
-		fclose( $pipes[1] );
+		return [
+			'proc' => $process,
+			'pipe' => $pipes[1],
+		];
+	}
+
+	/**
+	 * Collect output and exit code from a started runner subprocess.
+	 *
+	 * @param array{proc: resource, pipe: resource} $handle
+	 * @return array{output: string, exit_code: int}
+	 */
+	private function finish_runner_process( array $handle ): array {
+		$output = (string) stream_get_contents( $handle['pipe'] );
+		fclose( $handle['pipe'] );
 
 		return [
 			'output'    => $output,
-			'exit_code' => proc_close( $process ),
+			'exit_code' => proc_close( $handle['proc'] ),
 		];
 	}
 
@@ -765,7 +1040,7 @@ PHP
 	 * Directory the runner keeps its state in, which depends on the project directory.
 	 */
 	private function get_base_dir(): string {
-		return sys_get_temp_dir() . '/wp-cli-test-parallel-' . substr( md5( (string) realpath( $this->temp_dir ) ), 0, 8 );
+		return $this->temp_dir . '/tmp/wp-cli-test-parallel-' . substr( md5( (string) realpath( $this->temp_dir ) ), 0, 8 );
 	}
 
 	private function remove_dir( string $dir ): void {

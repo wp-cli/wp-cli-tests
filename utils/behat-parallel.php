@@ -285,13 +285,18 @@ function wp_cli_tests_estimate_scenario_cost( array $steps ) {
 /**
  * Collect the scenarios to run, with their expected cost and whether they need the first worker.
  *
- * @param string $features_folder
- * @param string $tags            Behat tag expression, without the --tags= prefix.
+ * @param string               $features_folder
+ * @param string|array<string> $tags            Behat tag expression(s), without the --tags= prefix.
  * @return array<array{path: string, cost: int, shared: bool}>
  */
 function wp_cli_tests_collect_scenarios( $features_folder, $tags ) {
-	$parser    = wp_cli_tests_gherkin_parser();
-	$filter    = '' !== $tags ? new TagFilter( $tags ) : null;
+	$parser  = wp_cli_tests_gherkin_parser();
+	$filters = [];
+	foreach ( is_array( $tags ) ? $tags : [ $tags ] as $expression ) {
+		if ( '' !== $expression ) {
+			$filters[] = new TagFilter( $expression );
+		}
+	}
 	$scenarios = [];
 
 	// With code coverage, building a Phar of the bundle itself rewrites its Composer autoloader
@@ -315,8 +320,10 @@ function wp_cli_tests_collect_scenarios( $features_folder, $tags ) {
 
 		foreach ( $feature->getScenarios() as $scenario ) {
 			/** @var ScenarioInterface $scenario */
-			if ( null !== $filter && ! $filter->isScenarioMatch( $feature, $scenario ) ) {
-				continue;
+			foreach ( $filters as $filter ) {
+				if ( ! $filter->isScenarioMatch( $feature, $scenario ) ) {
+					continue 2;
+				}
 			}
 
 			$text = $background . wp_cli_tests_steps_text( $scenario->getSteps() );
@@ -507,48 +514,196 @@ function wp_cli_tests_create_chunks( array $scenarios, $workers ) {
 }
 
 /**
- * Atomically claim the next chunk index from a shared cursor file.
+ * Atomically claim the next chunk index from a shared append-only claim journal.
  *
- * Uses an exclusive flock() so parallel workers on the host and inside Docker containers
- * sharing the queue directory via bind mount never claim the same chunk.
+ * Uses an exclusive flock() and appends one newline-terminated integer per claimed chunk without
+ * truncating, so a crash mid-write cannot reset the queue or duplicate earlier claims.
  *
- * @param string $cursor_file  Path to the cursor file storing the next unclaimed chunk index.
+ * @param string $cursor_file  Path to the append-only claim journal file.
  * @param int    $total_chunks Total number of chunks in the queue.
- * @return int|null Zero-based chunk index, or null when the queue is exhausted.
+ * @return int|null|false Zero-based chunk index, null when exhausted, or false on queue error.
  */
 function wp_cli_tests_claim_next_chunk( $cursor_file, $total_chunks ) {
 	if ( $total_chunks <= 0 ) {
 		return null;
 	}
 
-	$handle = fopen( $cursor_file, 'c+' );
+	// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Callers inspect the false return value.
+	$handle = @fopen( $cursor_file, 'c+' );
 	if ( false === $handle ) {
-		return null;
+		return false;
 	}
 
 	if ( ! flock( $handle, LOCK_EX ) ) {
 		fclose( $handle );
-		return null;
+		return false;
 	}
 
-	rewind( $handle );
-	$contents = trim( (string) stream_get_contents( $handle ) );
-	$next     = '' === $contents ? 0 : (int) $contents;
+	if ( ! rewind( $handle ) ) {
+		flock( $handle, LOCK_UN );
+		fclose( $handle );
+		return false;
+	}
 
-	if ( $next >= $total_chunks ) {
+	$contents = stream_get_contents( $handle );
+	if ( false === $contents ) {
+		flock( $handle, LOCK_UN );
+		fclose( $handle );
+		return false;
+	}
+
+	// A valid journal is empty or holds newline-terminated sequential integers (0, 1, 2, ...).
+	if ( '' !== $contents && "\n" !== substr( $contents, -1 ) ) {
+		flock( $handle, LOCK_UN );
+		fclose( $handle );
+		return false;
+	}
+
+	$lines = '' === $contents ? [] : preg_split( '/\r?\n/', $contents );
+	if ( false === $lines ) {
+		flock( $handle, LOCK_UN );
+		fclose( $handle );
+		return false;
+	}
+
+	$claimed    = 0;
+	$last_index = count( $lines ) - 1;
+	foreach ( $lines as $index => $line ) {
+		if ( '' === $line && $index === $last_index ) {
+			continue;
+		}
+		if ( ! preg_match( '/^\d+$/', $line ) || (int) $line !== $claimed ) {
+			flock( $handle, LOCK_UN );
+			fclose( $handle );
+			return false;
+		}
+		++$claimed;
+	}
+
+	if ( $claimed >= $total_chunks ) {
 		flock( $handle, LOCK_UN );
 		fclose( $handle );
 		return null;
 	}
 
-	rewind( $handle );
-	ftruncate( $handle, 0 );
-	fwrite( $handle, (string) ( $next + 1 ) . "\n" );
-	fflush( $handle );
+	if ( 0 !== fseek( $handle, 0, SEEK_END ) ) {
+		flock( $handle, LOCK_UN );
+		fclose( $handle );
+		return false;
+	}
+
+	$entry   = "{$claimed}\n";
+	$written = fwrite( $handle, $entry );
+	if ( false === $written || strlen( $entry ) !== $written || ! fflush( $handle ) ) {
+		flock( $handle, LOCK_UN );
+		fclose( $handle );
+		return false;
+	}
+
 	flock( $handle, LOCK_UN );
 	fclose( $handle );
 
-	return $next;
+	return $claimed;
+}
+
+/**
+ * Extract all --tags expressions from Behat arguments and user arguments.
+ *
+ * @param array<string> $behat_args Arguments generated by run-behat-tests.
+ * @param array<string> $user_args  Arguments supplied by the user.
+ * @param bool          $docker     Whether scenarios will execute inside Docker containers.
+ * @return array<string>
+ */
+function wp_cli_tests_extract_tag_expressions( array $behat_args, array $user_args, $docker = false ) {
+	$expressions = [];
+
+	foreach ( $behat_args as $arg ) {
+		if ( 0 === strpos( $arg, '--tags=' ) ) {
+			$tags = substr( $arg, strlen( '--tags=' ) );
+			// Containers check for PHP extensions and versions themselves, as theirs can differ from the host's.
+			if ( $docker ) {
+				$tags = (string) preg_replace( '/(^|&&)~@(require-extension-[A-Za-z0-9_]+|(require|less-than)-php-[0-9.]+)/', '', $tags );
+				$tags = trim( $tags, '&' );
+			}
+			if ( '' !== $tags ) {
+				$expressions[] = $tags;
+			}
+		}
+	}
+
+	$expect_tag_value = false;
+	foreach ( $user_args as $arg ) {
+		if ( $expect_tag_value ) {
+			$expect_tag_value = false;
+			if ( '' !== $arg ) {
+				$expressions[] = $arg;
+			}
+			continue;
+		}
+		if ( '--tags' === $arg ) {
+			$expect_tag_value = true;
+		} elseif ( 0 === strpos( $arg, '--tags=' ) ) {
+			$tags = substr( $arg, strlen( '--tags=' ) );
+			if ( '' !== $tags ) {
+				$expressions[] = $tags;
+			}
+		}
+	}
+
+	return $expressions;
+}
+
+/**
+ * Determine whether Behat exited non-zero solely because every scenario in a chunk was excluded
+ * by an active filter (such as container-side PHP tags in Docker mode, --tag-expression, or --role).
+ *
+ * @param string $output Combined STDOUT/STDERR of a single Behat chunk invocation.
+ * @return bool
+ */
+function wp_cli_tests_is_filtered_empty_chunk( $output ) {
+	return false !== strpos( $output, 'No scenarios' )
+		&& false !== strpos( $output, 'No specifications found at path(s)' );
+}
+
+/**
+ * Write a file completely or abort the runner with a clear error.
+ *
+ * @param string $path
+ * @param string $contents
+ */
+function wp_cli_tests_write_file_or_exit( $path, $contents ) {
+	$written = file_put_contents( $path, $contents );
+	if ( false === $written || strlen( $contents ) !== $written ) {
+		fwrite( STDERR, "Error: Could not write {$path}.\n" );
+		exit( 1 );
+	}
+}
+
+/**
+ * Recursively remove a temporary run directory (best effort).
+ *
+ * @param string $dir
+ */
+function wp_cli_tests_remove_dir( $dir ) {
+	if ( ! is_dir( $dir ) ) {
+		return;
+	}
+
+	$items = scandir( $dir );
+	if ( is_array( $items ) ) {
+		foreach ( array_diff( $items, [ '.', '..' ] ) as $item ) {
+			$path = $dir . '/' . $item;
+			if ( is_dir( $path ) && ! is_link( $path ) ) {
+				wp_cli_tests_remove_dir( $path );
+			} else {
+				// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup.
+				@unlink( $path );
+			}
+		}
+	}
+
+	// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup.
+	@rmdir( $dir );
 }
 
 /**
@@ -577,9 +732,9 @@ function wp_cli_tests_extract_failed_scenarios( $output ) {
 /**
  * Run a single chunk of scenarios inside a worker process.
  *
- * @param array<string> $command_prefix   Command and arguments before the scenario list file.
- * @param string        $scenario_file    Path to the chunk's .scenarios file.
- * @param string        $coverage_id      Unique WP_CLI_TEST_COVERAGE_ID for this chunk.
+ * @param array<string> $command_prefix    Command and arguments before the scenario list file.
+ * @param string        $scenario_file     Path to the chunk's .scenarios file.
+ * @param string        $coverage_id       Unique WP_CLI_TEST_COVERAGE_ID for this chunk.
  * @param string        $chunk_output_file Temporary file for capturing this chunk's output.
  * @return array{exit_code: int, output: string}
  */
@@ -617,7 +772,7 @@ function wp_cli_tests_run_worker_chunk( array $command_prefix, $scenario_file, $
 	}
 
 	return [
-		'exit_code' => $exit_code,
+		'exit_code' => $exit_code < 0 ? 1 : $exit_code,
 		'output'    => $output,
 	];
 }
@@ -639,15 +794,16 @@ function wp_cli_tests_run_worker( $config_file, $worker_index ) {
 		return 1;
 	}
 
-	$base_dir        = (string) $config['base_dir'];
-	$cursor_file     = (string) $config['cursor_file'];
-	$chunks          = isset( $config['chunks'] ) && is_array( $config['chunks'] ) ? $config['chunks'] : [];
-	$shared_file     = isset( $config['shared_file'] ) && is_string( $config['shared_file'] ) ? $config['shared_file'] : null;
-	$command_prefix  = isset( $config['command_prefix'] ) && is_array( $config['command_prefix'] ) ? $config['command_prefix'] : [];
-	$coverage_prefix = isset( $config['coverage_prefix'] ) ? (string) $config['coverage_prefix'] : '';
+	$run_dir            = isset( $config['run_dir'] ) ? (string) $config['run_dir'] : (string) $config['base_dir'];
+	$cursor_file        = (string) $config['cursor_file'];
+	$chunks             = isset( $config['chunks'] ) && is_array( $config['chunks'] ) ? $config['chunks'] : [];
+	$shared_file        = isset( $config['shared_file'] ) && is_string( $config['shared_file'] ) ? $config['shared_file'] : null;
+	$command_prefix     = isset( $config['command_prefix'] ) && is_array( $config['command_prefix'] ) ? $config['command_prefix'] : [];
+	$coverage_prefix    = isset( $config['coverage_prefix'] ) ? (string) $config['coverage_prefix'] : '';
+	$allow_empty_chunks = ! empty( $config['allow_empty_chunks'] );
 
-	$state_file        = "{$base_dir}/worker-{$worker_index}.state.json";
-	$chunk_output_file = "{$base_dir}/worker-{$worker_index}-chunk.out";
+	$state_file        = "{$run_dir}/worker-{$worker_index}.state.json";
+	$chunk_output_file = "{$run_dir}/worker-{$worker_index}-chunk.out";
 
 	$exit_code    = 0;
 	$chunks_run   = 0;
@@ -674,6 +830,7 @@ function wp_cli_tests_run_worker( $config_file, $worker_index ) {
 	) use (
 		$command_prefix,
 		$coverage_prefix,
+		$allow_empty_chunks,
 		$worker_index,
 		$chunk_output_file,
 		&$exit_code,
@@ -689,40 +846,65 @@ function wp_cli_tests_run_worker( $config_file, $worker_index ) {
 
 		$coverage_id = "{$coverage_prefix}worker-{$worker_index}-{$chunk_suffix}";
 		$result      = wp_cli_tests_run_worker_chunk( $command_prefix, $scenario_file, $coverage_id, $chunk_output_file );
+		$chunk_code  = $result['exit_code'];
 
-		if ( $chunks_run > 0 && '' !== $result['output'] ) {
-			echo "\n";
-		}
-		if ( '' !== $result['output'] ) {
-			echo rtrim( $result['output'] ) . "\n";
+		if ( 0 !== $chunk_code && $allow_empty_chunks && wp_cli_tests_is_filtered_empty_chunk( $result['output'] ) ) {
+			$chunk_code = 0;
+		} else {
+			if ( $chunks_run > 0 && '' !== $result['output'] ) {
+				echo "\n";
+			}
+			if ( '' !== $result['output'] ) {
+				echo rtrim( $result['output'] ) . "\n";
+			}
 		}
 
 		++$chunks_run;
 		$ran_paths = array_merge( $ran_paths, $paths );
-		$exit_code = max( $exit_code, $result['exit_code'] );
+		$exit_code = max( $exit_code, $chunk_code );
 
-		$found_failures = wp_cli_tests_extract_failed_scenarios( $result['output'] );
-		if ( $found_failures ) {
-			$failed_paths = array_merge( $failed_paths, $found_failures );
-		} elseif ( 0 !== $result['exit_code'] ) {
-			// Without a parsed failure list, rerun every scenario from this chunk.
-			$failed_paths = array_merge( $failed_paths, $paths );
+		if ( 0 !== $chunk_code ) {
+			$found_failures = wp_cli_tests_extract_failed_scenarios( $result['output'] );
+			if ( $found_failures ) {
+				$failed_paths = array_merge( $failed_paths, $found_failures );
+			} else {
+				// Without a parsed failure list, rerun every scenario from this chunk.
+				$failed_paths = array_merge( $failed_paths, $paths );
+			}
 		}
 
 		$write_state();
 	};
 
-	if ( 0 === $worker_index && null !== $shared_file && is_file( $shared_file ) ) {
-		$run_scenario_file( $shared_file, 'shared' );
+	if ( 0 === $worker_index && null !== $shared_file ) {
+		if ( ! is_file( $shared_file ) ) {
+			fwrite( STDERR, "Error: Worker {$worker_index} could not find shared scenario list {$shared_file}.\n" );
+			$exit_code = max( $exit_code, 1 );
+			$write_state();
+		} else {
+			$run_scenario_file( $shared_file, 'shared' );
+		}
 	}
 
 	$total_chunks = count( $chunks );
-	$chunk_id     = wp_cli_tests_claim_next_chunk( $cursor_file, $total_chunks );
-	while ( null !== $chunk_id ) {
-		if ( isset( $chunks[ $chunk_id ] ) && is_file( $chunks[ $chunk_id ] ) ) {
-			$run_scenario_file( $chunks[ $chunk_id ], "c{$chunk_id}" );
-		}
+	while ( true ) {
 		$chunk_id = wp_cli_tests_claim_next_chunk( $cursor_file, $total_chunks );
+		if ( null === $chunk_id ) {
+			break;
+		}
+		if ( false === $chunk_id ) {
+			fwrite( STDERR, "Error: Worker {$worker_index} failed to claim the next chunk from {$cursor_file}.\n" );
+			$exit_code = max( $exit_code, 1 );
+			$write_state();
+			break;
+		}
+		if ( ! isset( $chunks[ $chunk_id ] ) || ! is_file( $chunks[ $chunk_id ] ) ) {
+			fwrite( STDERR, "Error: Worker {$worker_index} claimed missing chunk {$chunk_id}.\n" );
+			$exit_code = max( $exit_code, 1 );
+			$write_state();
+			continue;
+		}
+		$run_scenario_file( $chunks[ $chunk_id ], "c{$chunk_id}" );
 	}
 
 	if ( 0 === $chunks_run ) {
@@ -1213,14 +1395,20 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 	// Paths, name filters and reruns select their own scenarios, so run them as they are.
 	// Options that take a value as the next argument have to be told apart from paths.
 	$selects_scenarios = false;
+	$has_user_filter   = false;
 	$takes_value       = false;
 	foreach ( $user_args as $arg ) {
 		if ( $takes_value ) {
 			$takes_value = false;
 			continue;
 		}
-		if ( in_array( $arg, [ '--format', '-f', '--out', '-o', '--format-settings', '--tags', '--role', '--suite', '-s', '--profile', '-p', '--config', '-c', '--lang' ], true ) ) {
+		if ( in_array( $arg, [ '--format', '-f', '--out', '-o', '--format-settings', '--tags', '--tag-expression', '--role', '--suite', '-s', '--profile', '-p', '--config', '-c', '--lang' ], true ) ) {
 			$takes_value = true;
+			if ( in_array( $arg, [ '--tags', '--tag-expression', '--role', '--suite', '-s' ], true ) ) {
+				$has_user_filter = true;
+			}
+		} elseif ( 0 === strpos( $arg, '--tags=' ) || 0 === strpos( $arg, '--tag-expression=' ) || 0 === strpos( $arg, '--role=' ) || 0 === strpos( $arg, '--suite=' ) ) {
+			$has_user_filter = true;
 		} elseif ( '' === $arg || '-' !== $arg[0] || in_array( $arg, [ '--rerun', '--rerun-only' ], true ) || 0 === strpos( $arg, '--name' ) || '-n' === $arg ) {
 			$selects_scenarios = true;
 		}
@@ -1306,19 +1494,7 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 
 	require getcwd() . '/vendor/autoload.php';
 
-	$tags = '';
-	foreach ( $behat_args as $arg ) {
-		if ( 0 === strpos( $arg, '--tags=' ) ) {
-			$tags = substr( $arg, strlen( '--tags=' ) );
-		}
-	}
-
-	// Containers check for PHP extensions and versions themselves, as theirs can differ from the host's.
-	if ( $docker ) {
-		$tags = (string) preg_replace( '/(^|&&)~@(require-extension-[A-Za-z0-9_]+|(require|less-than)-php-[0-9.]+)/', '', $tags );
-		$tags = trim( $tags, '&' );
-	}
-
+	$tag_expressions = wp_cli_tests_extract_tag_expressions( $behat_args, $user_args, $docker );
 	$features_folder = getenv( 'BEHAT_FEATURES_FOLDER' ) ?: 'features';
 
 	if ( null !== $rerun_paths ) {
@@ -1334,7 +1510,7 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 		);
 		$workers   = 1;
 	} else {
-		$scenarios = wp_cli_tests_collect_scenarios( $features_folder, $tags );
+		$scenarios = wp_cli_tests_collect_scenarios( $features_folder, $tag_expressions );
 	}
 
 	if ( null !== $shard ) {
@@ -1387,18 +1563,28 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 		);
 	}
 
+	// Each invocation uses a unique subdirectory inside $base_dir for its queue, chunks, logs,
+	// and state files so concurrent runs in the same checkout do not clobber each other.
+	// Since $base_dir is bind-mounted into Docker containers, $run_dir is automatically visible inside them.
+	$run_dir = $base_dir . '/run-' . getmypid() . '-' . bin2hex( random_bytes( 4 ) );
+	if ( ! mkdir( $run_dir, 0777, true ) ) {
+		fwrite( STDERR, "Error: Could not create run directory {$run_dir}.\n" );
+		exit( 1 );
+	}
+	register_shutdown_function( 'wp_cli_tests_remove_dir', $run_dir );
+
 	// Single-worker Docker runs (such as --rerun or WP_CLI_TEST_PARALLEL=1) need no work-stealing queue.
 	if ( $workers < 2 ) {
 		$paths = array_column( $scenarios, 'path' );
-		$list  = "{$base_dir}/worker-0.scenarios";
+		$list  = "{$run_dir}/worker-0.scenarios";
 		file_put_contents( $list, implode( "\n", $paths ) . "\n" );
 
 		printf( "Running %d scenarios in 1 parallel worker in Docker containers.\n", count( $scenarios ) );
 
-		$name         = 'wp-cli-tests-' . substr( md5( $base_dir ), 0, 8 ) . '-0';
+		$name         = 'wp-cli-tests-' . substr( md5( $run_dir ), 0, 8 ) . '-0';
 		$containers[] = $name;
 		$containers[] = "{$name}-db";
-		$output_file  = "{$base_dir}/worker-0.log";
+		$output_file  = "{$run_dir}/worker-0.log";
 		$command      = wp_cli_tests_docker_worker_command( $name, (string) $php_image, $db_image, $mounts, array_values( $user_args ), $list );
 		$start        = microtime( true );
 		$proc         = proc_open(
@@ -1422,7 +1608,7 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 			$status = proc_get_status( $proc );
 		} while ( $status['running'] );
 
-		$code   = $status['exitcode'];
+		$code   = $status['exitcode'] < 0 ? 1 : $status['exitcode'];
 		$output = (string) file_get_contents( $output_file );
 		printf( "\n--- Worker 0 (%d scenarios, %.1fs, exit code %d)\n\n%s\n", count( $paths ), microtime( true ) - $start, $code, rtrim( $output ) );
 
@@ -1447,76 +1633,60 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 	$total_units = count( $chunks ) + ( empty( $shared_paths ) ? 0 : 1 );
 	$workers     = min( $workers, max( 1, $total_units ) );
 
-	// If every scenario requires shared resources, only worker 0 can run them.
-	if ( $workers < 2 && ! $docker ) {
-		$list = "{$base_dir}/worker-0.scenarios";
-		file_put_contents( $list, implode( "\n", $shared_paths ) . "\n" );
-		wp_cli_tests_run_behat_and_exit( array_merge( $all_args, [ $list ] ) );
-	}
-
-	// Remove stale queue and state files from earlier runs while keeping worker caches intact.
-	foreach ( [ 'chunk-*.scenarios', 'worker-*.state.json', 'worker-*-chunk.out' ] as $pattern ) {
-		$stale = glob( "{$base_dir}/{$pattern}" );
-		if ( is_array( $stale ) ) {
-			foreach ( $stale as $stale_file ) {
-				unlink( $stale_file );
-			}
-		}
-	}
-	foreach ( [ 'worker-0-shared.scenarios', 'queue-config.json', 'queue.cursor', 'worker-runner.php' ] as $stale_name ) {
-		if ( is_file( "{$base_dir}/{$stale_name}" ) ) {
-			unlink( "{$base_dir}/{$stale_name}" );
-		}
-	}
-
 	$chunk_files = [];
 	foreach ( $chunks as $chunk_id => $chunk_paths ) {
-		$chunk_file = "{$base_dir}/chunk-{$chunk_id}.scenarios";
-		file_put_contents( $chunk_file, implode( "\n", $chunk_paths ) . "\n" );
+		$chunk_file = "{$run_dir}/chunk-{$chunk_id}.scenarios";
+		wp_cli_tests_write_file_or_exit( $chunk_file, implode( "\n", $chunk_paths ) . "\n" );
 		$chunk_files[] = $chunk_file;
 	}
 
 	$shared_file = null;
 	if ( ! empty( $shared_paths ) ) {
-		$shared_file = "{$base_dir}/worker-0-shared.scenarios";
-		file_put_contents( $shared_file, implode( "\n", $shared_paths ) . "\n" );
+		$shared_file = "{$run_dir}/worker-0-shared.scenarios";
+		wp_cli_tests_write_file_or_exit( $shared_file, implode( "\n", $shared_paths ) . "\n" );
 	}
 
-	$cursor_file = "{$base_dir}/queue.cursor";
-	file_put_contents( $cursor_file, "0\n" );
+	$cursor_file = "{$run_dir}/queue.journal";
+	wp_cli_tests_write_file_or_exit( $cursor_file, '' );
 
 	$bin            = is_file( getcwd() . '/vendor/bin/run-behat-tests' ) ? 'vendor/bin' : 'bin';
 	$command_prefix = $docker
 		? array_merge( [ "{$bin}/run-behat-tests" ], array_values( $user_args ) )
 		: array_merge( [ PHP_BINARY, 'vendor/bin/behat' ], $all_args );
 
-	$queue_config_file = "{$base_dir}/queue-config.json";
-	file_put_contents(
+	$queue_config_file = "{$run_dir}/queue-config.json";
+	wp_cli_tests_write_file_or_exit(
 		$queue_config_file,
 		(string) json_encode(
 			[
-				'base_dir'        => $base_dir,
-				'cursor_file'     => $cursor_file,
-				'chunks'          => $chunk_files,
-				'shared_file'     => $shared_file,
-				'command_prefix'  => $command_prefix,
-				'coverage_prefix' => null !== $shard ? "shard-{$shard[0]}-" : '',
+				'base_dir'           => $base_dir,
+				'run_dir'            => $run_dir,
+				'cursor_file'        => $cursor_file,
+				'chunks'             => $chunk_files,
+				'shared_file'        => $shared_file,
+				'command_prefix'     => $command_prefix,
+				'coverage_prefix'    => null !== $shard ? "shard-{$shard[0]}-" : '',
+				'allow_empty_chunks' => $docker || $has_user_filter,
 			]
 		)
 	);
 
 	$worker_runner = __FILE__;
 	if ( $docker ) {
-		// Copy this runner into $base_dir (which is bind-mounted into every container) so containers
+		// Copy this runner into $run_dir (inside bind-mounted $base_dir) so containers
 		// always execute the host's worker loop even when WP_CLI_TEST_DOCKER_PHP uses another vendor/.
-		$worker_runner = "{$base_dir}/worker-runner.php";
-		copy( __FILE__, $worker_runner );
+		$worker_runner = "{$run_dir}/worker-runner.php";
+		if ( ! copy( __FILE__, $worker_runner ) ) {
+			fwrite( STDERR, "Error: Could not copy parallel worker runner to {$worker_runner}.\n" );
+			exit( 1 );
+		}
 	}
 
 	printf(
-		"Running %d scenarios in %d parallel workers%s (%d %s).\n",
+		"Running %d scenarios in %d parallel %s%s (%d %s).\n",
 		count( $scenarios ),
 		$workers,
+		1 === $workers ? 'worker' : 'workers',
 		$docker ? ' in Docker containers' : '',
 		$total_units,
 		1 === $total_units ? 'chunk' : 'chunks'
@@ -1534,15 +1704,15 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 			}
 		}
 
-		$output  = "{$base_dir}/worker-{$index}.log";
-		$state   = "{$base_dir}/worker-{$index}.state.json";
+		$output  = "{$run_dir}/worker-{$index}.log";
+		$state   = "{$run_dir}/worker-{$index}.state.json";
 		$command = escapeshellarg( PHP_BINARY )
 			. ' ' . escapeshellarg( $worker_runner )
 			. ' --worker ' . escapeshellarg( $queue_config_file )
 			. ' ' . escapeshellarg( (string) $index );
 
 		if ( $docker ) {
-			$name         = 'wp-cli-tests-' . substr( md5( $base_dir ), 0, 8 ) . "-{$index}";
+			$name         = 'wp-cli-tests-' . substr( md5( $run_dir ), 0, 8 ) . "-{$index}";
 			$containers[] = $name;
 			$containers[] = "{$name}-db";
 			$env          = getenv();
@@ -1596,8 +1766,8 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 			proc_close( $worker['proc'] );
 
 			$code      = $status['exitcode'];
-			$exit_code = max( $exit_code, $code );
-			$output    = (string) file_get_contents( $worker['output'] );
+			$exit_code = max( $exit_code, $code < 0 ? 1 : $code );
+			$output    = is_file( $worker['output'] ) ? (string) file_get_contents( $worker['output'] ) : '';
 
 			$state          = is_file( $worker['state'] ) ? json_decode( (string) file_get_contents( $worker['state'] ), true ) : null;
 			$scenario_count = is_array( $state ) && isset( $state['scenarios'] ) ? (int) $state['scenarios'] : 0;
@@ -1635,13 +1805,26 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 		}
 	}
 
-	if ( 0 !== $exit_code ) {
-		// If a worker terminated mid-chunk before updating its state file, rerun any scenarios
-		// that were not recorded as completed.
-		$incomplete = array_diff( array_column( $scenarios, 'path' ), $completed_paths );
-		if ( $incomplete ) {
-			$failed = array_merge( $failed, array_values( $incomplete ) );
-		}
+	// Always reconcile planned vs completed scenarios so silent queue/worker failures cannot pass.
+	$planned_paths = array_column( $scenarios, 'path' );
+	$incomplete    = array_values( array_diff( $planned_paths, $completed_paths ) );
+	if ( $incomplete ) {
+		fwrite(
+			STDERR,
+			sprintf(
+				"Error: %d planned %s did not complete: %s\n",
+				count( $incomplete ),
+				1 === count( $incomplete ) ? 'scenario' : 'scenarios',
+				implode( ', ', $incomplete )
+			)
+		);
+		$exit_code = max( $exit_code, 1 );
+		$failed    = array_merge( $failed, $incomplete );
+	}
+
+	if ( count( $completed_paths ) !== count( array_unique( $completed_paths ) ) ) {
+		fwrite( STDERR, "Error: Duplicate scenario executions detected across parallel workers.\n" );
+		$exit_code = max( $exit_code, 1 );
 	}
 
 	if ( $failed ) {
