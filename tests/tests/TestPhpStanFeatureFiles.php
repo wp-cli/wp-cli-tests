@@ -819,6 +819,35 @@ class TestPhpStanFeatureFiles extends FeatureFilesTestCase {
 		$this->assertDirectoryDoesNotExist( $this->target_dir . '/batch1' );
 	}
 
+	public function test_extraction_refuses_to_write_through_symlink(): void {
+		if ( '\\' === DIRECTORY_SEPARATOR ) {
+			$this->markTestSkipped( 'Symlink creation requires elevated privileges on Windows.' );
+		}
+
+		$this->create_feature_file(
+			'example.feature',
+			"Feature: Example\n"
+			. "  Scenario: A PHP block\n"
+			. "    Given a test.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$foo = 'bar';\n"
+			. "      \"\"\"\n"
+		);
+
+		$outside = $this->temp_dir . '/outside.txt';
+		file_put_contents( $outside, 'original' );
+
+		mkdir( $this->target_dir . '/batch0', 0777, true );
+		symlink( $outside, $this->target_dir . '/batch0/example.feature_L4_E7.php' );
+
+		$result = $this->run_script( array( 'extract', 'features', 'extracted' ) );
+
+		$this->assertSame( 1, $result['exit_code'] );
+		$this->assertStringContainsString( 'Could not write', $result['output'] );
+		$this->assertSame( 'original', file_get_contents( $outside ) );
+	}
+
 	public function test_report_fails_without_a_manifest(): void {
 		$result = $this->run_script( array( 'report', 'extracted', 'batch0.json' ) );
 

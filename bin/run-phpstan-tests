@@ -71,7 +71,87 @@ hash_string() {
 	fi
 }
 
+neon_quote() {
+	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"
+}
+
+ensure_private_cache_root() {
+	php -r '
+		$dir = $argv[1];
+		$uid = isset( $argv[2] ) && "" !== $argv[2] ? (int) $argv[2] : null;
+		umask( 0077 );
+		if ( ! file_exists( $dir ) && ! is_link( $dir ) ) {
+			@mkdir( $dir, 0700, true );
+		}
+		clearstatcache( true, $dir );
+		if ( is_link( $dir ) || ! is_dir( $dir ) ) {
+			exit( 1 );
+		}
+		if ( "\\" !== DIRECTORY_SEPARATOR ) {
+			$expected_uid = function_exists( "posix_geteuid" ) ? posix_geteuid() : $uid;
+			if ( null !== $expected_uid ) {
+				$owner = @fileowner( $dir );
+				if ( false === $owner || $owner !== $expected_uid ) {
+					exit( 1 );
+				}
+			}
+			$perms = @fileperms( $dir );
+			if ( false === $perms ) {
+				exit( 1 );
+			}
+			if ( 0 !== ( $perms & 0077 ) ) {
+				@chmod( $dir, 0700 );
+				clearstatcache( true, $dir );
+				$perms = @fileperms( $dir );
+				if ( false === $perms || 0 !== ( $perms & 0077 ) ) {
+					exit( 1 );
+				}
+			}
+		}
+		exit( 0 );
+	' -- "$1" "$2" 2>/dev/null
+}
+
+acquire_cache_lock() {
+	LOCK_PATH="$1"
+
+	if mkdir "$LOCK_PATH" 2>/dev/null
+	then
+		printf '%s\n' "$$" > "$LOCK_PATH/pid" 2>/dev/null || true
+		return 0
+	fi
+
+	# Lock already exists: check once whether its recorded owner PID is dead.
+	if [ -d "$LOCK_PATH" ] && [ ! -L "$LOCK_PATH" ] && [ -f "$LOCK_PATH/pid" ] && [ ! -L "$LOCK_PATH/pid" ]
+	then
+		LOCK_PID=$(cat "$LOCK_PATH/pid" 2>/dev/null || echo "")
+		case "$LOCK_PID" in
+			''|*[!0-9]*)
+				return 1
+				;;
+		esac
+
+		if ! kill -0 "$LOCK_PID" 2>/dev/null
+		then
+			rm -rf "$LOCK_PATH" 2>/dev/null || true
+			if mkdir "$LOCK_PATH" 2>/dev/null
+			then
+				printf '%s\n' "$$" > "$LOCK_PATH/pid" 2>/dev/null || true
+				return 0
+			fi
+		fi
+	fi
+
+	return 1
+}
+
 write_if_changed() {
+	if [ -L "$2" ]
+	then
+		rm -f "$1"
+		return 1
+	fi
+
 	if [ -f "$2" ] && cmp -s "$1" "$2"
 	then
 		rm -f "$1"
@@ -84,35 +164,64 @@ if [ -d "features" ] && [ -n "$FEATURE_CONFIG" ] && [ -f "$DIR/utils/phpstan-fea
 then
 	RUN_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t 'feature_phpstan')
 	PIDS=""
+	OWNED_LOCK_DIR=""
 	cleanup() {
 		for PID in $PIDS
 		do
 			kill "$PID" 2>/dev/null || true
 		done
+		PIDS=""
 		rm -rf "$RUN_DIR"
+		if [ -n "$OWNED_LOCK_DIR" ]
+		then
+			rm -rf "$OWNED_LOCK_DIR"
+			OWNED_LOCK_DIR=""
+		fi
 	}
-	trap cleanup EXIT HUP INT TERM
+	trap cleanup EXIT
+	trap 'exit 129' HUP
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
 
 	TMP_BASE="${TMPDIR:-/tmp}"
 	TMP_BASE="${TMP_BASE%/}"
 	[ -n "$TMP_BASE" ] || TMP_BASE="/"
-	PROJECT_HASH=$(hash_string "$(id -u 2>/dev/null || echo 0):$(pwd)")
+	UID_VAL=$(id -u 2>/dev/null || echo 0)
+	PROJECT_HASH=$(hash_string "${UID_VAL}:$(pwd)")
 
-	# Keep extracted blocks and generated configs in a deterministic package-scoped
-	# directory so PHPStan can reuse both its DI container cache and per-batch
-	# result caches across runs without clobbering the main project's result cache.
-	if [ -n "${WP_CLI_TEST_NO_CACHE:-}" ]
+	# Keep extracted blocks, generated configs, and per-batch result caches in a
+	# user-private package-scoped directory so PHPStan can reuse both its DI
+	# container cache and per-batch result caches without clobbering the main
+	# project's result cache or racing with concurrent runs.
+	CACHE_DIR="$RUN_DIR"
+	if [ -z "${WP_CLI_TEST_NO_CACHE:-}" ]
 	then
-		CACHE_DIR="$RUN_DIR"
-		RESULT_CACHE_PREFIX="$RUN_DIR/result-cache"
-	else
-		CACHE_DIR="${TMP_BASE}/wp-cli-test-phpstan-features-${PROJECT_HASH}"
-		if mkdir -p "$CACHE_DIR" 2>/dev/null
+		if [ "$TMP_BASE" = "/" ]
 		then
-			RESULT_CACHE_PREFIX="%tmpDir%/wp-cli-test-phpstan-features-${PROJECT_HASH}"
+			CACHE_ROOT="/wp-cli-test-cache-${UID_VAL}"
 		else
-			CACHE_DIR="$RUN_DIR"
-			RESULT_CACHE_PREFIX="$RUN_DIR/result-cache"
+			CACHE_ROOT="${TMP_BASE}/wp-cli-test-cache-${UID_VAL}"
+		fi
+
+		if ensure_private_cache_root "$CACHE_ROOT" "$UID_VAL"
+		then
+			CANDIDATE_CACHE_DIR="${CACHE_ROOT}/phpstan-features-${PROJECT_HASH}"
+			CANDIDATE_LOCK_DIR="${CANDIDATE_CACHE_DIR}.lock"
+			if [ ! -L "$CANDIDATE_CACHE_DIR" ] \
+				&& [ ! -L "$CANDIDATE_CACHE_DIR/blocks" ] \
+				&& [ ! -L "$CANDIDATE_CACHE_DIR/phpstan-feature-files.neon" ] \
+				&& acquire_cache_lock "$CANDIDATE_LOCK_DIR"
+			then
+				OWNED_LOCK_DIR="$CANDIDATE_LOCK_DIR"
+				if (umask 077 && mkdir -p "$CANDIDATE_CACHE_DIR" 2>/dev/null) \
+					&& [ ! -L "$CANDIDATE_CACHE_DIR" ]
+				then
+					CACHE_DIR="$CANDIDATE_CACHE_DIR"
+				else
+					rm -rf "$OWNED_LOCK_DIR"
+					OWNED_LOCK_DIR=""
+				fi
+			fi
 		fi
 	fi
 
@@ -133,116 +242,139 @@ then
 				echo "		- $(pwd)/vendor/wp-cli/wp-cli"
 			fi
 		} > "$RUN_DIR/phpstan-feature-files.neon.tmp"
-		write_if_changed "$RUN_DIR/phpstan-feature-files.neon.tmp" "$CACHE_DIR/phpstan-feature-files.neon"
-
-		BATCH_COUNT=0
-		for BATCH in "$CACHE_DIR"/blocks/batch*
-		do
-			[ -d "$BATCH" ] || continue
-			BATCH_COUNT=$((BATCH_COUNT + 1))
-		done
-
-		MAX_JOBS=1
-		if [ "$BATCH_COUNT" -gt 1 ]
+		if ! write_if_changed "$RUN_DIR/phpstan-feature-files.neon.tmp" "$CACHE_DIR/phpstan-feature-files.neon"
 		then
-			if command -v nproc >/dev/null 2>&1
-			then
-				MAX_JOBS=$(nproc 2>/dev/null || echo 2)
-			elif command -v sysctl >/dev/null 2>&1
-			then
-				MAX_JOBS=$(sysctl -n hw.ncpu 2>/dev/null || echo 2)
-			else
-				MAX_JOBS=2
-			fi
-
-			case "$MAX_JOBS" in
-				''|*[!0-9]*) MAX_JOBS=2 ;;
-			esac
-
-			# Cap concurrency so multiple PHPStan processes do not exhaust memory.
-			if [ "$MAX_JOBS" -gt 4 ]
-			then
-				MAX_JOBS=4
-			elif [ "$MAX_JOBS" -lt 1 ]
-			then
-				MAX_JOBS=1
-			fi
-		fi
-
-		# Blocks are spread over batches that do not declare the same symbol twice,
-		# so that PHPStan does not resolve a name to another block's declaration.
-		RUNNING=0
-		for BATCH in "$CACHE_DIR"/blocks/batch*
-		do
-			[ -d "$BATCH" ] || continue
-
-			NAME="$(basename "$BATCH")"
-			BATCH_CONFIG="$CACHE_DIR/phpstan-feature-files-$NAME.neon"
-
-			{
-				echo "includes:"
-				echo "	- phpstan-feature-files.neon"
-				echo "parameters:"
-				echo "	resultCachePath: ${RESULT_CACHE_PREFIX}-${NAME}.php"
-			} > "$RUN_DIR/phpstan-feature-files-$NAME.neon.tmp"
-			write_if_changed "$RUN_DIR/phpstan-feature-files-$NAME.neon.tmp" "$BATCH_CONFIG"
-
-			if [ "$BATCH_COUNT" -gt 1 ] && [ "$MAX_JOBS" -gt 1 ]
-			then
-				vendor/bin/phpstan --memory-limit=2048M analyse \
-					--configuration="$BATCH_CONFIG" \
-					--error-format=json \
-					--no-progress \
-					"$BATCH" > "$RUN_DIR/$NAME.json" 2>"$RUN_DIR/$NAME.stderr" &
-				PIDS="$PIDS $!"
-				RUNNING=$((RUNNING + 1))
-
-				if [ "$RUNNING" -ge "$MAX_JOBS" ]
-				then
-					for PID in $PIDS
-					do
-						wait "$PID" || true
-					done
-					PIDS=""
-					RUNNING=0
-				fi
-			else
-				vendor/bin/phpstan --memory-limit=2048M analyse \
-					--configuration="$BATCH_CONFIG" \
-					--error-format=json \
-					--no-progress \
-					"$BATCH" > "$RUN_DIR/$NAME.json" 2>"$RUN_DIR/$NAME.stderr" || true
-			fi
-		done
-
-		for PID in $PIDS
-		do
-			wait "$PID" || true
-		done
-		PIDS=""
-
-		# The findings are reported against the feature files they came from,
-		# so PHPStan's own output is only of interest when it produced none.
-		for BATCH in "$CACHE_DIR"/blocks/batch*
-		do
-			[ -d "$BATCH" ] || continue
-
-			NAME="$(basename "$BATCH")"
-			if [ ! -s "$RUN_DIR/$NAME.json" ] && [ -s "$RUN_DIR/$NAME.stderr" ]
-			then
-				cat "$RUN_DIR/$NAME.stderr" >&2
-			fi
-		done
-
-		# The glob stays unexpanded when no batch produced results, which is the
-		# case for a package whose feature files hold no PHP block at all. The
-		# report is still worth running, as it lists the blocks that were skipped.
-		set -- "$RUN_DIR"/batch*.json
-		if [ -f "$1" ]
-		then
-			php "$DIR/utils/phpstan-feature-files.php" report "$CACHE_DIR/blocks" "$@" || EXIT_CODE=$?
+			printf 'Error: Could not write "%s".\n' "$CACHE_DIR/phpstan-feature-files.neon" >&2
+			EXIT_CODE=1
 		else
-			php "$DIR/utils/phpstan-feature-files.php" report "$CACHE_DIR/blocks" || EXIT_CODE=$?
+			BATCH_COUNT=0
+			BATCH_NAMES=""
+			for BATCH in "$CACHE_DIR"/blocks/batch*
+			do
+				[ -d "$BATCH" ] || continue
+				NAME="$(basename "$BATCH")"
+				BATCH_COUNT=$((BATCH_COUNT + 1))
+				BATCH_NAMES="$BATCH_NAMES $NAME"
+			done
+
+			MAX_JOBS=1
+			if [ "$BATCH_COUNT" -gt 1 ]
+			then
+				if command -v nproc >/dev/null 2>&1
+				then
+					MAX_JOBS=$(nproc 2>/dev/null || echo 2)
+				elif command -v sysctl >/dev/null 2>&1
+				then
+					MAX_JOBS=$(sysctl -n hw.ncpu 2>/dev/null || echo 2)
+				else
+					MAX_JOBS=2
+				fi
+
+				case "$MAX_JOBS" in
+					''|*[!0-9]*) MAX_JOBS=2 ;;
+				esac
+
+				# Cap concurrency so multiple PHPStan processes do not exhaust memory.
+				if [ "$MAX_JOBS" -gt 4 ]
+				then
+					MAX_JOBS=4
+				elif [ "$MAX_JOBS" -lt 1 ]
+				then
+					MAX_JOBS=1
+				fi
+			fi
+
+			# Blocks are spread over batches that do not declare the same symbol twice,
+			# so that PHPStan does not resolve a name to another block's declaration.
+			RUNNING=0
+			for NAME in $BATCH_NAMES
+			do
+				BATCH="$CACHE_DIR/blocks/$NAME"
+				BATCH_CONFIG="$CACHE_DIR/phpstan-feature-files-$NAME.neon"
+				RESULT_CACHE_FILE="$CACHE_DIR/result-cache-$NAME.php"
+
+				if [ -L "$RESULT_CACHE_FILE" ]
+				then
+					printf 'Error: Refusing to use symlink "%s".\n' "$RESULT_CACHE_FILE" >&2
+					EXIT_CODE=1
+					continue
+				fi
+
+				RESULT_CACHE_NEON=$(neon_quote "$RESULT_CACHE_FILE")
+				{
+					echo "includes:"
+					echo "	- phpstan-feature-files.neon"
+					echo "parameters:"
+					echo "	resultCachePath: ${RESULT_CACHE_NEON}"
+				} > "$RUN_DIR/phpstan-feature-files-$NAME.neon.tmp"
+				if ! write_if_changed "$RUN_DIR/phpstan-feature-files-$NAME.neon.tmp" "$BATCH_CONFIG"
+				then
+					printf 'Error: Could not write "%s".\n' "$BATCH_CONFIG" >&2
+					EXIT_CODE=1
+					continue
+				fi
+
+				if [ "$BATCH_COUNT" -gt 1 ] && [ "$MAX_JOBS" -gt 1 ]
+				then
+					vendor/bin/phpstan --memory-limit=2048M analyse \
+						--configuration="$BATCH_CONFIG" \
+						--error-format=json \
+						--no-progress \
+						"$BATCH" > "$RUN_DIR/$NAME.json" 2>"$RUN_DIR/$NAME.stderr" &
+					PIDS="$PIDS $!"
+					RUNNING=$((RUNNING + 1))
+
+					if [ "$RUNNING" -ge "$MAX_JOBS" ]
+					then
+						for PID in $PIDS
+						do
+							wait "$PID" || true
+						done
+						PIDS=""
+						RUNNING=0
+					fi
+				else
+					vendor/bin/phpstan --memory-limit=2048M analyse \
+						--configuration="$BATCH_CONFIG" \
+						--error-format=json \
+						--no-progress \
+						"$BATCH" > "$RUN_DIR/$NAME.json" 2>"$RUN_DIR/$NAME.stderr" || true
+				fi
+			done
+
+			for PID in $PIDS
+			do
+				wait "$PID" || true
+			done
+			PIDS=""
+
+			# Verify every scheduled batch produced JSON output before reporting, so
+			# a killed or crashed batch can never turn into a false pass.
+			if [ "$BATCH_COUNT" -eq 0 ]
+			then
+				php "$DIR/utils/phpstan-feature-files.php" report "$CACHE_DIR/blocks" || EXIT_CODE=$?
+			else
+				set --
+				for NAME in $BATCH_NAMES
+				do
+					if [ -s "$RUN_DIR/$NAME.json" ]
+					then
+						set -- "$@" "$RUN_DIR/$NAME.json"
+					else
+						if [ -s "$RUN_DIR/$NAME.stderr" ]
+						then
+							cat "$RUN_DIR/$NAME.stderr" >&2
+						fi
+						printf 'Error: PHPStan batch "%s" did not produce any JSON output.\n' "$NAME" >&2
+						EXIT_CODE=1
+					fi
+				done
+
+				if [ "$#" -gt 0 ]
+				then
+					php "$DIR/utils/phpstan-feature-files.php" report "$CACHE_DIR/blocks" "$@" || EXIT_CODE=$?
+				fi
+			fi
 		fi
 	else
 		EXIT_CODE=1

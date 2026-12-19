@@ -92,18 +92,18 @@ class TestAgentReportDefaults extends TestCase {
 	 */
 	public static function data_environments(): array {
 		return [
-			'no agent'                  => [ [], '' ],
-			'Claude Code'               => [ [ 'CLAUDECODE' => '1' ], '-q --report=emacs' ],
-			'generic AI_AGENT marker'   => [ [ 'AI_AGENT' => 'some-agent' ], '-q --report=emacs' ],
-			'Antigravity'               => [ [ 'ANTIGRAVITY_AGENT' => '1' ], '-q --report=emacs' ],
+			'no agent'                  => [ [], '--no-cache' ],
+			'Claude Code'               => [ [ 'CLAUDECODE' => '1' ], '-q --report=emacs --no-cache' ],
+			'generic AI_AGENT marker'   => [ [ 'AI_AGENT' => 'some-agent' ], '-q --report=emacs --no-cache' ],
+			'Antigravity'               => [ [ 'ANTIGRAVITY_AGENT' => '1' ], '-q --report=emacs --no-cache' ],
 			'agent opted out'           => [
 				[
 					'CLAUDECODE'        => '1',
 					'WP_CLI_TEST_QUIET' => '',
 				],
-				'',
+				'--no-cache',
 			],
-			'quiet asked for by a user' => [ [ 'WP_CLI_TEST_QUIET' => '1' ], '-q --report=emacs' ],
+			'quiet asked for by a user' => [ [ 'WP_CLI_TEST_QUIET' => '1' ], '-q --report=emacs --no-cache' ],
 		];
 	}
 

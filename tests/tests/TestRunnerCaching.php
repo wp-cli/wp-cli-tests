@@ -5,7 +5,8 @@ namespace WP_CLI\Tests\Tests;
 use WP_CLI\Tests\TestCase;
 
 /**
- * Caching and multi-batch behavior of `run-phpcs-tests` and `run-phpstan-tests`.
+ * Caching, locking, signal handling, and multi-batch behavior of
+ * `run-phpcs-tests` and `run-phpstan-tests`.
  */
 class TestRunnerCaching extends TestCase {
 
@@ -59,7 +60,7 @@ class TestRunnerCaching extends TestCase {
 		);
 
 		foreach ( $iterator as $file ) {
-			if ( $file->isDir() ) {
+			if ( $file->isDir() && ! $file->isLink() ) {
 				rmdir( $file->getPathname() );
 			} else {
 				unlink( $file->getPathname() );
@@ -67,6 +68,15 @@ class TestRunnerCaching extends TestCase {
 		}
 
 		rmdir( $dir );
+	}
+
+	/**
+	 * Returns the user-private cache root expected under `$this->runner_tmp_dir`.
+	 */
+	private function expected_cache_root(): string {
+		$uid = function_exists( 'posix_geteuid' ) ? posix_geteuid() : (int) trim( (string) shell_exec( 'id -u' ) );
+
+		return $this->runner_tmp_dir . '/wp-cli-test-cache-' . $uid;
 	}
 
 	/**
@@ -150,18 +160,21 @@ class TestRunnerCaching extends TestCase {
 		return false === $lines ? [] : $lines;
 	}
 
-	public function test_phpcs_enables_package_scoped_cache_by_default_and_respects_overrides(): void {
+	public function test_phpcs_enables_private_package_scoped_cache_and_respects_overrides(): void {
 		touch( $this->project_dir . '/phpcs.xml.dist' );
-		$log_file = $this->install_phpcs_stub();
+		$log_file   = $this->install_phpcs_stub();
+		$cache_root = $this->expected_cache_root();
 
 		$first = $this->run_runner( 'run-phpcs-tests' );
 		$this->assertSame( 0, $first['exit_code'], $first['output'] );
 		$first_calls = $this->consume_log( $log_file );
 		$this->assertCount( 1, $first_calls );
 		$this->assertMatchesRegularExpression(
-			'#^--cache=' . preg_quote( $this->runner_tmp_dir, '#' ) . '/wp-cli-test-phpcs-[0-9a-f-]+\.cache$#',
+			'#^--cache=' . preg_quote( $cache_root, '#' ) . '/phpcs-[0-9a-f-]+\.cache$#',
 			$first_calls[0]
 		);
+		$this->assertDirectoryExists( $cache_root );
+		$this->assertSame( 0700, (int) fileperms( $cache_root ) & 0777 );
 
 		$second = $this->run_runner( 'run-phpcs-tests' );
 		$this->assertSame( 0, $second['exit_code'], $second['output'] );
@@ -182,10 +195,44 @@ class TestRunnerCaching extends TestCase {
 		$this->assertSame( 0, $custom_cache['exit_code'], $custom_cache['output'] );
 		$this->assertSame( [ '--cache=/tmp/custom.cache' ], $this->consume_log( $log_file ) );
 
-		// WP_CLI_TEST_NO_CACHE=1 disables the default cache flag.
+		// WP_CLI_TEST_NO_CACHE=1 explicitly passes --no-cache so any ruleset cache setting is overridden.
 		$no_cache_env = $this->run_runner( 'run-phpcs-tests', [], [ 'WP_CLI_TEST_NO_CACHE' => '1' ] );
 		$this->assertSame( 0, $no_cache_env['exit_code'], $no_cache_env['output'] );
-		$this->assertSame( [ '' ], $this->consume_log( $log_file ) );
+		$this->assertSame( [ '--no-cache' ], $this->consume_log( $log_file ) );
+	}
+
+	public function test_phpcs_disables_default_cache_for_message_and_severity_filters(): void {
+		touch( $this->project_dir . '/phpcs.xml.dist' );
+		$log_file   = $this->install_phpcs_stub();
+		$cache_root = $this->expected_cache_root();
+
+		$filter_cases = [
+			[ '-m' ],
+			[ '-ms' ],
+			[ '-pm' ],
+			[ '-n' ],
+			[ '-w' ],
+			[ '--severity=8' ],
+			[ '--error-severity=8' ],
+			[ '--warning-severity=0' ],
+		];
+
+		foreach ( $filter_cases as $args ) {
+			$result = $this->run_runner( 'run-phpcs-tests', $args );
+			$this->assertSame( 0, $result['exit_code'], $result['output'] );
+			$calls = $this->consume_log( $log_file );
+			$this->assertSame( [ implode( ' ', $args ) ], $calls );
+		}
+
+		// Options after `--` are paths, not flags, so default caching stays enabled.
+		$after_separator = $this->run_runner( 'run-phpcs-tests', [ '--', '-m.php' ] );
+		$this->assertSame( 0, $after_separator['exit_code'], $after_separator['output'] );
+		$calls = $this->consume_log( $log_file );
+		$this->assertCount( 1, $calls );
+		$this->assertMatchesRegularExpression(
+			'#^--cache=' . preg_quote( $cache_root, '#' ) . '/phpcs-[0-9a-f-]+\.cache -- -m\.php$#',
+			$calls[0]
+		);
 	}
 
 	public function test_phpcs_caches_feature_blocks_and_runs_in_parallel(): void {
@@ -201,7 +248,8 @@ class TestRunnerCaching extends TestCase {
 			. "      \"\"\"\n"
 		);
 
-		$log_file = $this->install_phpcs_stub();
+		$log_file   = $this->install_phpcs_stub();
+		$cache_root = $this->expected_cache_root();
 
 		$first = $this->run_runner( 'run-phpcs-tests' );
 		$this->assertSame( 0, $first['exit_code'], $first['output'] );
@@ -210,12 +258,12 @@ class TestRunnerCaching extends TestCase {
 		$this->assertStringContainsString( '--parallel=8', $first_calls[0] );
 		$this->assertSame(
 			1,
-			preg_match( '#--cache=(' . preg_quote( $this->runner_tmp_dir, '#' ) . '/wp-cli-test-phpcs-features-[0-9a-f-]+\.cache)#', $first_calls[0] ),
+			preg_match( '#--cache=(' . preg_quote( $cache_root, '#' ) . '/phpcs-features-[0-9a-f-]+\.cache)#', $first_calls[0] ),
 			$first_calls[0]
 		);
 		$this->assertSame(
 			1,
-			preg_match( '#--basepath=(' . preg_quote( $this->runner_tmp_dir, '#' ) . '/wp-cli-test-phpcs-features-[0-9a-f-]+)#', $first_calls[0], $matches ),
+			preg_match( '#--basepath=(' . preg_quote( $cache_root, '#' ) . '/phpcs-features-[0-9a-f-]+)#', $first_calls[0], $matches ),
 			$first_calls[0]
 		);
 
@@ -227,14 +275,65 @@ class TestRunnerCaching extends TestCase {
 		$this->assertSame( 0, $second['exit_code'], $second['output'] );
 		$this->assertSame( $first_calls, $this->consume_log( $log_file ) );
 
-		// WP_CLI_TEST_NO_CACHE=1 omits --cache and cleans up its ephemeral extraction dir.
+		// WP_CLI_TEST_NO_CACHE=1 explicitly passes --no-cache and cleans up its ephemeral dir.
 		$no_cache = $this->run_runner( 'run-phpcs-tests', [], [ 'WP_CLI_TEST_NO_CACHE' => '1' ] );
 		$this->assertSame( 0, $no_cache['exit_code'], $no_cache['output'] );
 		$no_cache_calls = $this->consume_log( $log_file );
 		$this->assertCount( 1, $no_cache_calls );
 		$this->assertStringNotContainsString( '--cache=', $no_cache_calls[0] );
+		$this->assertStringContainsString( '--no-cache', $no_cache_calls[0] );
 		$this->assertSame( 1, preg_match( '#--basepath=(\S+)#', $no_cache_calls[0], $ephemeral_matches ), $no_cache_calls[0] );
 		$this->assertDirectoryDoesNotExist( $ephemeral_matches[1] );
+	}
+
+	public function test_phpcs_falls_back_when_cache_root_is_symlink_or_lock_is_held(): void {
+		touch( $this->project_dir . '/phpcs.xml.dist' );
+		mkdir( $this->project_dir . '/features' );
+		file_put_contents(
+			$this->project_dir . '/features/example.feature',
+			"Feature: Example\n"
+			. "  Scenario: A PHP block\n"
+			. "    Given a test.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$foo = 'bar';\n"
+			. "      \"\"\"\n"
+		);
+
+		$log_file   = $this->install_phpcs_stub();
+		$cache_root = $this->expected_cache_root();
+
+		// 1. Symlinked cache root is rejected and falls back to uncached ephemeral runs.
+		$symlink_target = $this->temp_dir . '/elsewhere';
+		mkdir( $symlink_target, 0700 );
+		symlink( $symlink_target, $cache_root );
+
+		$symlink_run = $this->run_runner( 'run-phpcs-tests' );
+		$this->assertSame( 0, $symlink_run['exit_code'], $symlink_run['output'] );
+		$symlink_calls = $this->consume_log( $log_file );
+		$this->assertCount( 2, $symlink_calls );
+		$this->assertSame( '', $symlink_calls[0] );
+		$this->assertStringContainsString( '--no-cache', $symlink_calls[1] );
+		$this->assertSame( [ '.', '..' ], scandir( $symlink_target ) );
+		unlink( $cache_root );
+
+		// 2. Establish a persistent cache, then simulate a live concurrent lock.
+		$warm = $this->run_runner( 'run-phpcs-tests' );
+		$this->assertSame( 0, $warm['exit_code'], $warm['output'] );
+		$warm_calls = $this->consume_log( $log_file );
+		$this->assertSame( 1, preg_match( '#--cache=(' . preg_quote( $cache_root, '#' ) . '/phpcs-([0-9a-f-]+))\.cache#', $warm_calls[0], $m ), $warm_calls[0] );
+
+		$lock_dir = $m[1] . '.lock';
+		mkdir( $lock_dir, 0700 );
+		file_put_contents( $lock_dir . '/pid', getmypid() . "\n" );
+
+		$concurrent = $this->run_runner( 'run-phpcs-tests' );
+		$this->assertSame( 0, $concurrent['exit_code'], $concurrent['output'] );
+		$concurrent_calls = $this->consume_log( $log_file );
+		$this->assertCount( 2, $concurrent_calls );
+		$this->assertSame( '', $concurrent_calls[0] );
+		$this->assertStringContainsString( '--no-cache', $concurrent_calls[1] );
+		$this->assertDirectoryExists( $lock_dir, 'Live lock held by another process must not be removed.' );
 	}
 
 	public function test_phpstan_caches_feature_batches_separately_and_aggregates_parallel_runs(): void {
@@ -258,7 +357,8 @@ class TestRunnerCaching extends TestCase {
 			. "      \"\"\"\n"
 		);
 
-		$log_file = $this->temp_dir . '/phpstan-calls.log';
+		$log_file   = $this->temp_dir . '/phpstan-calls.log';
+		$cache_root = $this->expected_cache_root();
 
 		// Stub PHPStan: record `--configuration=...` and target batch dir, and emit a
 		// valid PHPStan JSON payload with a finding on batch1 so report aggregation is exercised.
@@ -314,6 +414,8 @@ PHP;
 		$this->assertSame( 1, $first['exit_code'], $first['output'] );
 		$this->assertStringContainsString( 'features/example.feature', str_replace( '\\', '/', $first['output'] ) );
 		$this->assertStringContainsString( 'Variable $undefined might not be defined.', $first['output'] );
+		$this->assertDirectoryExists( $cache_root );
+		$this->assertSame( 0700, (int) fileperms( $cache_root ) & 0777 );
 
 		$first_calls = $this->consume_log( $log_file );
 		sort( $first_calls );
@@ -322,6 +424,8 @@ PHP;
 		list( $batch0_config, $batch0_dir ) = explode( "\t", $first_calls[0] );
 		list( $batch1_config, $batch1_dir ) = explode( "\t", $first_calls[1] );
 
+		$cache_dir = dirname( $batch0_config );
+		$this->assertSame( 0, strpos( $cache_dir, $cache_root . '/phpstan-features-' ) );
 		$this->assertFileExists( $batch0_config );
 		$this->assertFileExists( $batch1_config );
 		$this->assertDirectoryExists( $batch0_dir );
@@ -329,13 +433,14 @@ PHP;
 
 		$batch0_neon = (string) file_get_contents( $batch0_config );
 		$batch1_neon = (string) file_get_contents( $batch1_config );
-		$this->assertSame( 1, preg_match( '/resultCachePath:\s*(\S+)/', $batch0_neon, $m0 ), $batch0_neon );
-		$this->assertSame( 1, preg_match( '/resultCachePath:\s*(\S+)/', $batch1_neon, $m1 ), $batch1_neon );
+		$this->assertSame( 1, preg_match( "/resultCachePath:\\s*'([^']+)'/", $batch0_neon, $m0 ), $batch0_neon );
+		$this->assertSame( 1, preg_match( "/resultCachePath:\\s*'([^']+)'/", $batch1_neon, $m1 ), $batch1_neon );
 		$this->assertNotSame( $m0[1], $m1[1], 'Each batch must use a distinct resultCachePath.' );
-		$this->assertStringContainsString( '%tmpDir%/wp-cli-test-phpstan-features-', $m0[1] );
+		$this->assertSame( $cache_dir . '/result-cache-batch0.php', $m0[1] );
+		$this->assertSame( $cache_dir . '/result-cache-batch1.php', $m1[1] );
 
 		// Stamp past mtimes on generated configs and extracted blocks, then re-run to verify caching preserves them.
-		$base_config = dirname( $batch0_config ) . '/phpstan-feature-files.neon';
+		$base_config = $cache_dir . '/phpstan-feature-files.neon';
 		$block0_file = $batch0_dir . '/example.feature_L4_E7.php';
 		$past        = time() - 3600;
 		touch( $base_config, $past );
@@ -356,6 +461,25 @@ PHP;
 		$this->assertSame( $past, filemtime( $batch1_config ) );
 		$this->assertSame( $past, filemtime( $block0_file ) );
 
+		// Holding the cache lock with a live PID forces fallback to an ephemeral dir without clobbering the cache.
+		$lock_dir = $cache_dir . '.lock';
+		mkdir( $lock_dir, 0700 );
+		file_put_contents( $lock_dir . '/pid', getmypid() . "\n" );
+		file_put_contents( $cache_dir . '/sentinel.txt', 'untouched' );
+
+		$concurrent = $this->run_runner( 'run-phpstan-tests', [], [ 'STUB_LOG_FILE' => $log_file ] );
+		$this->assertSame( 1, $concurrent['exit_code'], $concurrent['output'] );
+		$concurrent_calls = $this->consume_log( $log_file );
+		$this->assertCount( 2, $concurrent_calls );
+		list( $concurrent_config, $concurrent_batch_dir ) = explode( "\t", $concurrent_calls[0] );
+		$this->assertNotSame( $cache_dir, dirname( $concurrent_config ) );
+		$this->assertFileDoesNotExist( $concurrent_config );
+		$this->assertDirectoryDoesNotExist( $concurrent_batch_dir );
+		$this->assertDirectoryExists( $lock_dir, 'Live lock must not be removed by concurrent run.' );
+		$this->assertSame( 'untouched', file_get_contents( $cache_dir . '/sentinel.txt' ) );
+		unlink( $lock_dir . '/pid' );
+		rmdir( $lock_dir );
+
 		// WP_CLI_TEST_NO_CACHE=1 uses an ephemeral directory and cleans it up on exit.
 		$no_cache = $this->run_runner(
 			'run-phpstan-tests',
@@ -371,5 +495,127 @@ PHP;
 		list( $ephemeral_config, $ephemeral_batch_dir ) = explode( "\t", $no_cache_calls[0] );
 		$this->assertFileDoesNotExist( $ephemeral_config );
 		$this->assertDirectoryDoesNotExist( $ephemeral_batch_dir );
+	}
+
+	public function test_phpstan_fails_when_a_batch_produces_no_json(): void {
+		touch( $this->project_dir . '/phpstan-feature-files.neon.dist' );
+		mkdir( $this->project_dir . '/features' );
+		file_put_contents(
+			$this->project_dir . '/features/example.feature',
+			"Feature: Example\n"
+			. "  Scenario: First class\n"
+			. "    Given a first.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      class DuplicateWidget {}\n"
+			. "      \"\"\"\n"
+			. "  Scenario: Second class\n"
+			. "    Given a second.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      class DuplicateWidget {}\n"
+			. "      \"\"\"\n"
+		);
+
+		// Stub PHPStan: batch0 succeeds with valid JSON, batch1 crashes without producing JSON.
+		$stub = <<<'PHP'
+#!/usr/bin/env php
+<?php
+$batch = (string) end( $argv );
+if ( false !== strpos( $batch, 'batch1' ) ) {
+	fwrite( STDERR, "Fatal error: simulated batch1 crash\n" );
+	exit( 137 );
+}
+echo json_encode(
+	[
+		'totals' => [
+			'errors'      => 0,
+			'file_errors' => 0,
+		],
+		'files'  => (object) [],
+		'errors' => [],
+	]
+);
+exit( 0 );
+PHP;
+
+		file_put_contents( $this->project_dir . '/vendor/bin/phpstan', $stub );
+		chmod( $this->project_dir . '/vendor/bin/phpstan', 0755 );
+
+		$result = $this->run_runner( 'run-phpstan-tests' );
+
+		$this->assertSame( 1, $result['exit_code'], $result['output'] );
+		$this->assertStringContainsString( 'Fatal error: simulated batch1 crash', $result['output'] );
+		$this->assertStringContainsString( 'PHPStan batch "batch1" did not produce any JSON output.', $result['output'] );
+	}
+
+	public function test_phpstan_exits_nonzero_on_sigterm_without_false_ok(): void {
+		if ( ! function_exists( 'posix_kill' ) ) {
+			$this->markTestSkipped( 'ext-posix is required to send SIGTERM.' );
+		}
+
+		touch( $this->project_dir . '/phpstan-feature-files.neon.dist' );
+		mkdir( $this->project_dir . '/features' );
+		file_put_contents(
+			$this->project_dir . '/features/example.feature',
+			"Feature: Example\n"
+			. "  Scenario: First class\n"
+			. "    Given a first.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      class DuplicateWidget {}\n"
+			. "      \"\"\"\n"
+			. "  Scenario: Second class\n"
+			. "    Given a second.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      class DuplicateWidget {}\n"
+			. "      \"\"\"\n"
+		);
+
+		$ready_file = $this->temp_dir . '/phpstan-ready';
+		$stub       = "#!/bin/sh\ntouch " . escapeshellarg( $ready_file ) . "\nsleep 10\n";
+		file_put_contents( $this->project_dir . '/vendor/bin/phpstan', $stub );
+		chmod( $this->project_dir . '/vendor/bin/phpstan', 0755 );
+
+		$command = 'exec ' . escapeshellarg( dirname( __DIR__, 2 ) . '/bin/run-phpstan-tests' );
+		$process = proc_open(
+			$command,
+			[
+				1 => [ 'pipe', 'w' ],
+				2 => [ 'pipe', 'w' ],
+			],
+			$pipes,
+			$this->project_dir,
+			[
+				'PATH'   => (string) getenv( 'PATH' ),
+				'TMPDIR' => $this->runner_tmp_dir,
+			]
+		);
+		$this->assertIsResource( $process );
+
+		// Wait until the stub PHPStan process has started.
+		$deadline = microtime( true ) + 5.0;
+		while ( ! file_exists( $ready_file ) && microtime( true ) < $deadline ) {
+			usleep( 20000 );
+		}
+		$this->assertFileExists( $ready_file, 'Stub PHPStan process did not start in time.' );
+
+		$status = proc_get_status( $process );
+		posix_kill( $status['pid'], 15 );
+
+		$stdout = (string) stream_get_contents( $pipes[1] );
+		$stderr = (string) stream_get_contents( $pipes[2] );
+		fclose( $pipes[1] );
+		fclose( $pipes[2] );
+		$exit_code = proc_close( $process );
+
+		$output = $stdout . $stderr;
+		$this->assertNotSame( 0, $exit_code, 'SIGTERM must not produce a zero exit code.' );
+		$this->assertStringNotContainsString( '[OK]', $output );
+
+		// Ensure the lock directory was released on signal termination.
+		$locks = glob( $this->expected_cache_root() . '/*.lock' );
+		$this->assertSame( [], false === $locks ? [] : $locks );
 	}
 }

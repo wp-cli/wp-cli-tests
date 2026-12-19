@@ -266,13 +266,19 @@ function collect_blocks( array $lines ) {
  *
  * Leaving an unchanged file untouched preserves its modification time so
  * static analysis and code-style caches can reuse results across runs.
+ * Symlinks are rejected so writes never follow a link outside the target
+ * directory.
  *
  * @param string $path     File path to write.
  * @param string $contents Expected file contents.
  * @return bool Whether the file now holds the expected contents.
  */
 function write_file_if_changed( $path, $contents ) {
-	if ( ! is_link( $path ) && is_file( $path ) && is_readable( $path ) && file_get_contents( $path ) === $contents ) {
+	if ( is_link( $path ) ) {
+		return false;
+	}
+
+	if ( is_file( $path ) && is_readable( $path ) && file_get_contents( $path ) === $contents ) {
 		return true;
 	}
 
@@ -304,6 +310,27 @@ function remove_extracted_files( $target_dir, $pattern, array $keep = [] ) {
 		return;
 	}
 
+	// Build canonical realpath and device/inode lookup sets for kept paths so
+	// case-only renames on case-insensitive filesystems (e.g. macOS APFS)
+	// never unlink an active extracted block.
+	$keep_realpaths = [];
+	$keep_inodes    = [];
+	foreach ( array_keys( $keep ) as $kept_path ) {
+		if ( ! is_link( $kept_path ) ) {
+			$real = realpath( $kept_path );
+			if ( false !== $real ) {
+				$keep_realpaths[ normalize_path( $real ) ] = true;
+			}
+		}
+
+		if ( file_exists( $kept_path ) || is_link( $kept_path ) ) {
+			$stat = lstat( $kept_path );
+			if ( false !== $stat && isset( $stat['dev'], $stat['ino'] ) && 0 !== (int) $stat['ino'] ) {
+				$keep_inodes[ $stat['dev'] . ':' . $stat['ino'] ] = true;
+			}
+		}
+	}
+
 	$files = new RecursiveIteratorIterator(
 		new RecursiveDirectoryIterator( $target_dir, RecursiveDirectoryIterator::SKIP_DOTS ),
 		RecursiveIteratorIterator::CHILD_FIRST
@@ -317,8 +344,26 @@ function remove_extracted_files( $target_dir, $pattern, array $keep = [] ) {
 			if ( ! $contents->valid() ) {
 				rmdir( $pathname );
 			}
-		} elseif ( preg_match( $pattern, $fileinfo->getFilename() ) && ! isset( $keep[ normalize_path( $pathname ) ] ) ) {
-			unlink( $pathname );
+		} elseif ( preg_match( $pattern, $fileinfo->getFilename() ) ) {
+			$is_kept = isset( $keep[ normalize_path( $pathname ) ] );
+
+			if ( ! $is_kept && ! $fileinfo->isLink() ) {
+				$real = realpath( $pathname );
+				if ( false !== $real && isset( $keep_realpaths[ normalize_path( $real ) ] ) ) {
+					$is_kept = true;
+				}
+			}
+
+			if ( ! $is_kept && ! empty( $keep_inodes ) && ( file_exists( $pathname ) || is_link( $pathname ) ) ) {
+				$stat = lstat( $pathname );
+				if ( false !== $stat && isset( $stat['dev'], $stat['ino'] ) && 0 !== (int) $stat['ino'] && isset( $keep_inodes[ $stat['dev'] . ':' . $stat['ino'] ] ) ) {
+					$is_kept = true;
+				}
+			}
+
+			if ( ! $is_kept ) {
+				unlink( $pathname );
+			}
 		}
 	}
 }

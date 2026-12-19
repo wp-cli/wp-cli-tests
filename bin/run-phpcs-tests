@@ -25,15 +25,124 @@ hash_string() {
 	fi
 }
 
+ensure_private_cache_root() {
+	php -r '
+		$dir = $argv[1];
+		$uid = isset( $argv[2] ) && "" !== $argv[2] ? (int) $argv[2] : null;
+		umask( 0077 );
+		if ( ! file_exists( $dir ) && ! is_link( $dir ) ) {
+			@mkdir( $dir, 0700, true );
+		}
+		clearstatcache( true, $dir );
+		if ( is_link( $dir ) || ! is_dir( $dir ) ) {
+			exit( 1 );
+		}
+		if ( "\\" !== DIRECTORY_SEPARATOR ) {
+			$expected_uid = function_exists( "posix_geteuid" ) ? posix_geteuid() : $uid;
+			if ( null !== $expected_uid ) {
+				$owner = @fileowner( $dir );
+				if ( false === $owner || $owner !== $expected_uid ) {
+					exit( 1 );
+				}
+			}
+			$perms = @fileperms( $dir );
+			if ( false === $perms ) {
+				exit( 1 );
+			}
+			if ( 0 !== ( $perms & 0077 ) ) {
+				@chmod( $dir, 0700 );
+				clearstatcache( true, $dir );
+				$perms = @fileperms( $dir );
+				if ( false === $perms || 0 !== ( $perms & 0077 ) ) {
+					exit( 1 );
+				}
+			}
+		}
+		exit( 0 );
+	' -- "$1" "$2" 2>/dev/null
+}
+
+acquire_cache_lock() {
+	LOCK_PATH="$1"
+
+	if mkdir "$LOCK_PATH" 2>/dev/null
+	then
+		printf '%s\n' "$$" > "$LOCK_PATH/pid" 2>/dev/null || true
+		return 0
+	fi
+
+	# Lock already exists: check once whether its recorded owner PID is dead.
+	if [ -d "$LOCK_PATH" ] && [ ! -L "$LOCK_PATH" ] && [ -f "$LOCK_PATH/pid" ] && [ ! -L "$LOCK_PATH/pid" ]
+	then
+		LOCK_PID=$(cat "$LOCK_PATH/pid" 2>/dev/null || echo "")
+		case "$LOCK_PID" in
+			''|*[!0-9]*)
+				return 1
+				;;
+		esac
+
+		if ! kill -0 "$LOCK_PID" 2>/dev/null
+		then
+			rm -rf "$LOCK_PATH" 2>/dev/null || true
+			if mkdir "$LOCK_PATH" 2>/dev/null
+			then
+				printf '%s\n' "$$" > "$LOCK_PATH/pid" 2>/dev/null || true
+				return 0
+			fi
+		fi
+	fi
+
+	return 1
+}
+
+OWNED_LOCK_DIR=""
+EPHEMERAL_FEATURE_DIR=""
+PHPCS_OUTPUT=""
+cleanup() {
+	if [ -n "$EPHEMERAL_FEATURE_DIR" ]; then
+		rm -rf "$EPHEMERAL_FEATURE_DIR"
+		EPHEMERAL_FEATURE_DIR=""
+	fi
+	if [ -n "$PHPCS_OUTPUT" ]; then
+		rm -f "$PHPCS_OUTPUT"
+		PHPCS_OUTPUT=""
+	fi
+	if [ -n "$OWNED_LOCK_DIR" ]; then
+		rm -rf "$OWNED_LOCK_DIR"
+		OWNED_LOCK_DIR=""
+	fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 NO_CACHE=0
 USER_CACHE_ARG=0
+SKIP_DEFAULT_CACHE=0
 if [ -n "${WP_CLI_TEST_NO_CACHE:-}" ]; then
 	NO_CACHE=1
 fi
 
+# Inspect CLI options (stopping at `--`) so explicit cache flags always win and
+# flags that change recorded error/warning counts without invalidating PHPCS's
+# cache key (`-m`, `-n`, `-w`, `--severity*`, `--error-severity*`,
+# `--warning-severity*`) never poison the default cache.
+SKIP_NEXT=0
 for ARG in "$@"
 do
+	if [ "$SKIP_NEXT" -eq 1 ]; then
+		SKIP_NEXT=0
+		continue
+	fi
+
 	case "$ARG" in
+		--)
+			break
+			;;
+		-d)
+			SKIP_NEXT=1
+			;;
 		--no-cache)
 			NO_CACHE=1
 			USER_CACHE_ARG=1
@@ -41,19 +150,88 @@ do
 		--cache|--cache=*)
 			USER_CACHE_ARG=1
 			;;
+		--severity|--severity=*|--error-severity|--error-severity=*|--warning-severity|--warning-severity=*)
+			SKIP_DEFAULT_CACHE=1
+			;;
+		--*)
+			;;
+		-?*)
+			case "$ARG" in
+				*[mnw]*)
+					SKIP_DEFAULT_CACHE=1
+					;;
+			esac
+			;;
 	esac
 done
 
-TMP_BASE="${TMPDIR:-/tmp}"
-TMP_BASE="${TMP_BASE%/}"
-[ -n "$TMP_BASE" ] || TMP_BASE="/"
-PROJECT_HASH=""
-if [ "$NO_CACHE" -eq 0 ] && { [ -d "$TMP_BASE" ] || mkdir -p "$TMP_BASE" 2>/dev/null; } && [ -w "$TMP_BASE" ]; then
-	PROJECT_HASH=$(hash_string "$(id -u 2>/dev/null || echo 0):$(pwd)")
+# An argument naming what to check applies to the files of the package itself,
+# so the blocks are left alone once a run has been narrowed down to a path.
+CHECK_BLOCKS=1
+for ARG in "$@"
+do
+	case "$ARG" in
+		-*) ;;
+		*) CHECK_BLOCKS=0 ;;
+	esac
+done
+
+HAS_PHPCS_CONFIG=0
+if [ -f ".phpcs.xml" ] || [ -f "phpcs.xml" ] || [ -f ".phpcs.xml.dist" ] || [ -f "phpcs.xml.dist" ]; then
+	HAS_PHPCS_CONFIG=1
+fi
+
+NEED_STEP1_CACHE=0
+if [ "$HAS_PHPCS_CONFIG" -eq 1 ] && [ "$NO_CACHE" -eq 0 ] && [ "$USER_CACHE_ARG" -eq 0 ] && [ "$SKIP_DEFAULT_CACHE" -eq 0 ]; then
+	NEED_STEP1_CACHE=1
+fi
+
+NEED_STEP2_CACHE=0
+if [ "$NO_CACHE" -eq 0 ] && [ "$CHECK_BLOCKS" -eq 1 ] && [ -d "features" ]; then
+	NEED_STEP2_CACHE=1
+fi
+
+PHPCS_CACHE_FILE=""
+PERSISTENT_FEATURE_DIR=""
+PERSISTENT_FEATURE_CACHE_FILE=""
+
+if [ "$NEED_STEP1_CACHE" -eq 1 ] || [ "$NEED_STEP2_CACHE" -eq 1 ]; then
+	TMP_BASE="${TMPDIR:-/tmp}"
+	TMP_BASE="${TMP_BASE%/}"
+	[ -n "$TMP_BASE" ] || TMP_BASE="/"
+	UID_VAL=$(id -u 2>/dev/null || echo 0)
+	if [ "$TMP_BASE" = "/" ]; then
+		CACHE_ROOT="/wp-cli-test-cache-${UID_VAL}"
+	else
+		CACHE_ROOT="${TMP_BASE}/wp-cli-test-cache-${UID_VAL}"
+	fi
+
+	if ensure_private_cache_root "$CACHE_ROOT" "$UID_VAL"; then
+		PROJECT_HASH=$(hash_string "${UID_VAL}:$(pwd)")
+		CANDIDATE_LOCK_DIR="${CACHE_ROOT}/phpcs-${PROJECT_HASH}.lock"
+
+		if acquire_cache_lock "$CANDIDATE_LOCK_DIR"; then
+			OWNED_LOCK_DIR="$CANDIDATE_LOCK_DIR"
+
+			CANDIDATE_PHPCS_CACHE="${CACHE_ROOT}/phpcs-${PROJECT_HASH}.cache"
+			if [ ! -L "$CANDIDATE_PHPCS_CACHE" ] && [ ! -d "$CANDIDATE_PHPCS_CACHE" ]; then
+				PHPCS_CACHE_FILE="$CANDIDATE_PHPCS_CACHE"
+			fi
+
+			CANDIDATE_FEATURE_DIR="${CACHE_ROOT}/phpcs-features-${PROJECT_HASH}"
+			CANDIDATE_FEATURE_CACHE="${CACHE_ROOT}/phpcs-features-${PROJECT_HASH}.cache"
+			if [ ! -L "$CANDIDATE_FEATURE_DIR" ] \
+				&& [ ! -L "$CANDIDATE_FEATURE_CACHE" ] \
+				&& [ ! -d "$CANDIDATE_FEATURE_CACHE" ]; then
+				PERSISTENT_FEATURE_DIR="$CANDIDATE_FEATURE_DIR"
+				PERSISTENT_FEATURE_CACHE_FILE="$CANDIDATE_FEATURE_CACHE"
+			fi
+		fi
+	fi
 fi
 
 # 1. Run standard PHP code style check if a configuration file exists.
-if [ -f ".phpcs.xml" ] || [ -f "phpcs.xml" ] || [ -f ".phpcs.xml.dist" ] || [ -f "phpcs.xml.dist" ]
+if [ "$HAS_PHPCS_CONFIG" -eq 1 ]
 then
 	EXTRA_ARGS=""
 
@@ -73,12 +251,10 @@ then
 		esac
 	fi
 
-	PHPCS_CACHE_FILE=""
-	if [ "$NO_CACHE" -eq 0 ] && [ "$USER_CACHE_ARG" -eq 0 ] && [ -n "$PROJECT_HASH" ]; then
-		PHPCS_CACHE_FILE="${TMP_BASE}/wp-cli-test-phpcs-${PROJECT_HASH}.cache"
-	fi
-
-	if [ -n "$PHPCS_CACHE_FILE" ]; then
+	if [ "$NO_CACHE" -eq 1 ] && [ "$USER_CACHE_ARG" -eq 0 ]; then
+		# shellcheck disable=SC2086 # Intentional word splitting of the optional arguments.
+		vendor/bin/phpcs $EXTRA_ARGS --no-cache "$@" || EXIT_CODE=$?
+	elif [ "$NEED_STEP1_CACHE" -eq 1 ] && [ -n "$PHPCS_CACHE_FILE" ]; then
 		# shellcheck disable=SC2086 # Intentional word splitting of the optional arguments.
 		vendor/bin/phpcs $EXTRA_ARGS --cache="$PHPCS_CACHE_FILE" "$@" || EXIT_CODE=$?
 	else
@@ -121,41 +297,22 @@ then
 	FEATURE_STANDARD="WP_CLI_CS_Feature_Files"
 fi
 
-# An argument naming what to check applies to the files of the package itself,
-# so the blocks are left alone once a run has been narrowed down to a path.
-CHECK_BLOCKS=1
-for ARG in "$@"
-do
-	case "$ARG" in
-		-*) ;;
-		*) CHECK_BLOCKS=0 ;;
-	esac
-done
-
 if [ "$CHECK_BLOCKS" -eq 1 ] && [ -d "features" ] \
 	&& [ -f "$DIR/utils/extract-feature-php.php" ]
 then
 	PHPCS_OUTPUT=$(mktemp 2>/dev/null || mktemp -t 'feature_phpcs_output')
 	FEATURE_CACHE_FILE=""
-	EPHEMERAL_FEATURE_DIR=""
 
-	if [ "$NO_CACHE" -eq 0 ] && [ -n "$PROJECT_HASH" ]; then
-		FEATURE_DIR="${TMP_BASE}/wp-cli-test-phpcs-features-${PROJECT_HASH}"
-		if mkdir -p "$FEATURE_DIR" 2>/dev/null; then
-			FEATURE_CACHE_FILE="${TMP_BASE}/wp-cli-test-phpcs-features-${PROJECT_HASH}.cache"
-		else
-			FEATURE_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t 'feature_phpcs')
-			EPHEMERAL_FEATURE_DIR="$FEATURE_DIR"
-		fi
+	if [ "$NEED_STEP2_CACHE" -eq 1 ] \
+		&& [ -n "$PERSISTENT_FEATURE_DIR" ] \
+		&& [ -n "$PERSISTENT_FEATURE_CACHE_FILE" ] \
+		&& (umask 077 && mkdir -p "$PERSISTENT_FEATURE_DIR" 2>/dev/null) \
+		&& [ ! -L "$PERSISTENT_FEATURE_DIR" ]; then
+		FEATURE_DIR="$PERSISTENT_FEATURE_DIR"
+		FEATURE_CACHE_FILE="$PERSISTENT_FEATURE_CACHE_FILE"
 	else
 		FEATURE_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t 'feature_phpcs')
 		EPHEMERAL_FEATURE_DIR="$FEATURE_DIR"
-	fi
-
-	if [ -n "$EPHEMERAL_FEATURE_DIR" ]; then
-		trap 'rm -rf "$EPHEMERAL_FEATURE_DIR" "$PHPCS_OUTPUT"' EXIT HUP INT TERM
-	else
-		trap 'rm -f "$PHPCS_OUTPUT"' EXIT HUP INT TERM
 	fi
 
 	# Results are only reported when the extraction they are based on succeeded.
@@ -176,6 +333,7 @@ then
 			else
 				vendor/bin/phpcs --standard="$FEATURE_STANDARD" \
 					--parallel=8 \
+					--no-cache \
 					--basepath="$FEATURE_DIR" "$FEATURE_DIR" >"$PHPCS_OUTPUT" 2>&1 || EXIT_CODE=$?
 			fi
 
