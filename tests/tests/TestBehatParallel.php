@@ -254,12 +254,12 @@ class TestBehatParallel extends TestCase {
 			file_put_contents( $custom_ini, "sys_temp_dir = \"{$escaped_decoy}\"\n" );
 			file_put_contents( $orig_scan_real . DIRECTORY_SEPARATOR . '10-marker.ini', "user_agent = \"wp-cli-scan-marker\"\n" );
 
+			$restart_ini = $root . DIRECTORY_SEPARATOR . 'xdebug-restart.ini';
+			file_put_contents( $restart_ini, "sys_temp_dir = \"{$escaped_decoy}\"\n" );
+
 			$autoload = dirname( __DIR__, 2 ) . DIRECTORY_SEPARATOR . 'vendor' . DIRECTORY_SEPARATOR . 'autoload.php';
 			$probe    = <<<'PHP'
 require $argv[1];
-// Set empty PHP_INI_SCAN_DIR inside the worker process (matching composer/xdebug-handler),
-// since PHP's proc_open() omits empty environment values when launching a subprocess.
-putenv( 'PHP_INI_SCAN_DIR=' );
 $fn = Closure::bind(
 	static function () {
 		return WP_CLI\Tests\Context\FeatureContext::get_sys_temp_dir_env_variables( [] );
@@ -274,9 +274,11 @@ $child_env = array_filter(
 		return null !== $v;
 	}
 );
+// Print one value per line using core string functions (ext-json is not bundled in core on PHP 7.2-7.4).
+$child_code = 'echo sys_get_temp_dir() . "\n" . ini_get( "user_agent" );';
 $cmd = version_compare( PHP_VERSION, '7.4', '>=' )
-	? [ PHP_BINARY, '-r', 'echo json_encode([sys_get_temp_dir(), ini_get("user_agent")]);' ]
-	: escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( 'echo json_encode([sys_get_temp_dir(), ini_get("user_agent")]);' );
+	? [ PHP_BINARY, '-r', $child_code ]
+	: escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( $child_code );
 $p = proc_open( $cmd, [ 1 => [ 'pipe', 'w' ] ], $pipes, null, $child_env );
 $out = stream_get_contents( $pipes[1] );
 fclose( $pipes[1] );
@@ -300,36 +302,57 @@ PHP;
 			} else {
 				unset( $env['PHPRC'], $env['PHP_INI_SCAN_DIR'], $env['XDEBUG_HANDLER_SETTINGS'] );
 			}
-			// Simulate composer/xdebug-handler restart with WP_CLI_TEST_PHP_TUNING=off:
-			// PHP_INI_SCAN_DIR is emptied while original scan dir and PHPRC live in XDEBUG_HANDLER_SETTINGS.
-			$env['PHPRC']                   = $root . DIRECTORY_SEPARATOR . 'deleted-xdebug-handler.ini';
-			$env['PHP_INI_SCAN_DIR']        = '';
-			$env['XDEBUG_HANDLER_SETTINGS'] = '0|0|' . $orig_scan_real . '|' . $custom_ini;
+			// Simulate composer/xdebug-handler restart passed through proc_open() (which drops empty
+			// PHP_INI_SCAN_DIR) with WP_CLI_TEST_PHP_TUNING=off: PHPRC matches $restart[0], while
+			// the original scan dir and host PHPRC live in XDEBUG_HANDLER_SETTINGS.
+			$env['PHPRC']                   = $restart_ini;
+			$env['XDEBUG_HANDLER_SETTINGS'] = $restart_ini . '|1|' . $orig_scan_real . '|' . $custom_ini . '|*|';
 			$env['TMPDIR']                  = $isolated_real;
 			$env['TEMP']                    = $isolated_real;
 			$env['TMP']                     = $isolated_real;
 
-			$process = proc_open(
-				$command,
-				[
-					1 => [ 'pipe', 'w' ],
-					2 => [ 'pipe', 'w' ],
-				],
-				$pipes,
-				null,
-				$env
-			);
-			$this->assertIsResource( $process );
-			$stdout = (string) stream_get_contents( $pipes[1] );
-			$stderr = (string) stream_get_contents( $pipes[2] );
-			fclose( $pipes[1] );
-			fclose( $pipes[2] );
-			$this->assertSame( 0, proc_close( $process ), $stderr );
+			// Pre-create an unwritable scan dir in the nearest ancestor to verify fallback to
+			// a writable parent candidate instead of throwing.
+			$key               = substr( md5( $isolated_real ), 0, 8 );
+			$blocked_scan_dir  = $root . DIRECTORY_SEPARATOR . "wp-cli-test-php-temp-dir-{$key}";
+			$blocked_created   = false;
+			$fallback_scan_dir = null;
+			if ( DIRECTORY_SEPARATOR !== '\\' && ( ! function_exists( 'posix_geteuid' ) || 0 !== posix_geteuid() ) ) {
+				mkdir( $blocked_scan_dir, 0555, true );
+				$blocked_created   = true;
+				$fallback_scan_dir = dirname( $root ) . DIRECTORY_SEPARATOR . "wp-cli-test-php-temp-dir-{$key}";
+			}
 
-			$decoded = json_decode( $stdout, true );
-			$this->assertIsArray( $decoded, "Unexpected output: {$stdout} (stderr: {$stderr})" );
-			$this->assertSame( $isolated_real, realpath( (string) $decoded[0] ), "Child PHP resolved '{$decoded[0]}' instead of '{$isolated_real}'." );
-			$this->assertSame( 'wp-cli-scan-marker', $decoded[1], 'Original PHP_INI_SCAN_DIR from XDEBUG_HANDLER_SETTINGS must be preserved.' );
+			try {
+				$process = proc_open(
+					$command,
+					[
+						1 => [ 'pipe', 'w' ],
+						2 => [ 'pipe', 'w' ],
+					],
+					$pipes,
+					null,
+					$env
+				);
+				$this->assertIsResource( $process );
+				$stdout = (string) stream_get_contents( $pipes[1] );
+				$stderr = (string) stream_get_contents( $pipes[2] );
+				fclose( $pipes[1] );
+				fclose( $pipes[2] );
+				$this->assertSame( 0, proc_close( $process ), $stderr );
+
+				$decoded = explode( "\n", $stdout );
+				$this->assertCount( 2, $decoded, "Unexpected output: {$stdout} (stderr: {$stderr})" );
+				$this->assertSame( $isolated_real, realpath( (string) $decoded[0] ), "Child PHP resolved '{$decoded[0]}' instead of '{$isolated_real}'." );
+				$this->assertSame( 'wp-cli-scan-marker', $decoded[1], 'Original PHP_INI_SCAN_DIR from XDEBUG_HANDLER_SETTINGS must be preserved.' );
+			} finally {
+				if ( $blocked_created && is_dir( $blocked_scan_dir ) ) {
+					chmod( $blocked_scan_dir, 0755 );
+				}
+				if ( null !== $fallback_scan_dir && is_dir( $fallback_scan_dir ) ) {
+					$this->remove_dir( $fallback_scan_dir );
+				}
+			}
 		} finally {
 			$this->remove_dir( $root );
 		}

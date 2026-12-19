@@ -744,12 +744,23 @@ class FeatureContext implements Context, LegacyAnnotations {
 		$phprc     = null;
 
 		$restart_settings = getenv( 'XDEBUG_HANDLER_SETTINGS' );
-		if ( '' === $scan_dirs && is_string( $restart_settings ) ) {
+		if ( is_string( $restart_settings ) && '' !== $restart_settings ) {
 			$restart = explode( '|', $restart_settings );
 			if ( isset( $restart[2], $restart[3] ) ) {
-				$scan_dirs = '*' === $restart[2] ? false : $restart[2];
-				$has_phprc = true;
-				$phprc     = '*' === $restart[3] ? null : $restart[3];
+				// composer/xdebug-handler clears PHP_INI_SCAN_DIR to "", which proc_open()
+				// drops on child launches (making getenv() return false) while PHPRC or the
+				// loaded INI still identifies the active restart INI file in $restart[0].
+				$active_restart = '' === $scan_dirs
+					|| (
+						false === $scan_dirs
+						&& '' !== $restart[0]
+						&& ( getenv( 'PHPRC' ) === $restart[0] || php_ini_loaded_file() === $restart[0] )
+					);
+				if ( $active_restart ) {
+					$scan_dirs = '*' === $restart[2] ? false : $restart[2];
+					$has_phprc = true;
+					$phprc     = '*' === $restart[3] ? null : $restart[3];
+				}
 			}
 		}
 
@@ -765,13 +776,17 @@ class FeatureContext implements Context, LegacyAnnotations {
 	}
 
 	/**
-	 * Pick a writable directory free of PATH_SEPARATOR for a generated PHP_INI_SCAN_DIR entry.
+	 * Pick a writable directory free of PATH_SEPARATOR and ensure the generated INI file
+	 * is written inside it, continuing through fallback candidates if an earlier candidate
+	 * is unwritable or cannot be created.
 	 *
 	 * @param string $preferred_base Usually the worker's temporary directory.
 	 * @param string $leaf_name      Subdirectory name to create inside the chosen base.
-	 * @return string|null Full path to the created/existing scan directory, or null on failure.
+	 * @param string $filename       INI file name inside the scan directory.
+	 * @param string $content        Exact INI file contents to ensure.
+	 * @return string|null Full path to the scan directory containing the written INI file, or null on failure.
 	 */
-	private static function ensure_ini_scan_dir( string $preferred_base, string $leaf_name ): ?string {
+	private static function write_ini_scan_file( string $preferred_base, string $leaf_name, string $filename, string $content ): ?string {
 		$candidates = [ $preferred_base ];
 
 		// Prefer the nearest non-root ancestor of $preferred_base so the scan directory
@@ -810,7 +825,24 @@ class FeatureContext implements Context, LegacyAnnotations {
 			}
 
 			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Try next candidate if directory cannot be created.
-			if ( ( is_dir( $ini_dir ) || @mkdir( $ini_dir, 0700, true ) || is_dir( $ini_dir ) ) && ! is_link( $ini_dir ) ) {
+			if ( ( ! is_dir( $ini_dir ) && ! @mkdir( $ini_dir, 0700, true ) && ! is_dir( $ini_dir ) ) || is_link( $ini_dir ) ) {
+				continue;
+			}
+
+			$ini_file = $ini_dir . DIRECTORY_SEPARATOR . $filename;
+			if ( is_link( $ini_file ) ) {
+				continue;
+			}
+
+			if ( is_file( $ini_file ) ) {
+				// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Try next candidate if file cannot be read.
+				if ( @file_get_contents( $ini_file ) === $content ) {
+					return $ini_dir;
+				}
+			}
+
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Try next candidate if directory is not writable.
+			if ( strlen( $content ) === @file_put_contents( $ini_file, $content ) ) {
 				return $ini_dir;
 			}
 		}
@@ -842,26 +874,18 @@ class FeatureContext implements Context, LegacyAnnotations {
 
 		$temp_dir = rtrim( sys_get_temp_dir(), '/\\' );
 		$key      = substr( md5( $configured ), 0, 8 );
-		$ini_dir  = self::ensure_ini_scan_dir( $temp_dir, "wp-cli-test-php-temp-dir-{$key}" );
+		$escaped  = str_replace( [ '\\', '"' ], [ '\\\\', '\\"' ], $configured );
+		$content  = "sys_temp_dir = \"{$escaped}\"\n";
+		$ini_dir  = self::write_ini_scan_file( $temp_dir, "wp-cli-test-php-temp-dir-{$key}", 'zz-wp-cli-tests-temp-dir.ini', $content );
 
 		if ( null === $ini_dir ) {
 			throw new RuntimeException(
 				sprintf(
-					"Could not create a PHP_INI_SCAN_DIR directory free of '%s' to propagate sys_temp_dir '%s'.",
+					"Could not create a writable PHP_INI_SCAN_DIR directory free of '%s' to propagate sys_temp_dir '%s'.",
 					PATH_SEPARATOR,
 					$configured
 				)
 			);
-		}
-
-		$escaped  = str_replace( [ '\\', '"' ], [ '\\\\', '\\"' ], $configured );
-		$ini_file = $ini_dir . DIRECTORY_SEPARATOR . 'zz-wp-cli-tests-temp-dir.ini';
-		$content  = "sys_temp_dir = \"{$escaped}\"\n";
-		if ( ! is_file( $ini_file ) || file_get_contents( $ini_file ) !== $content ) {
-			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Explicit exception thrown on failure below.
-			if ( false === @file_put_contents( $ini_file, $content ) ) {
-				throw new RuntimeException( sprintf( "Could not write '%s' to propagate sys_temp_dir.", $ini_file ) );
-			}
 		}
 
 		$env = [];
