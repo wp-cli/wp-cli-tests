@@ -20,6 +20,7 @@ parameters:
   scanFiles:
     - tests/phpstan/scan-files.php
     - utils/behat-parallel.php
+    - utils/generate-coverage.php
     - utils/generate-legacy-annotations.php
   treatPhpDocTypesAsCertain: false
   dynamicConstantNames:
