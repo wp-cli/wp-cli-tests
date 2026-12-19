@@ -57,7 +57,85 @@ const WP_CLI_TESTS_DOCKER_IMAGE_PREFIX = 'ghcr.io/wp-cli/wp-cli-tests-php';
  * @return string
  */
 function wp_cli_tests_failures_file() {
-	return sys_get_temp_dir() . '/wp-cli-test-parallel-failures.scenarios';
+	return rtrim( sys_get_temp_dir(), '/\\' ) . DIRECTORY_SEPARATOR . 'wp-cli-test-parallel-failures.scenarios';
+}
+
+/**
+ * Get the null device path for the current operating system.
+ *
+ * @param bool|null $is_windows Optional. Override Windows detection for testing.
+ * @return string
+ */
+function wp_cli_tests_null_device( $is_windows = null ) {
+	if ( null === $is_windows ) {
+		$is_windows = DIRECTORY_SEPARATOR === '\\';
+	}
+
+	return $is_windows ? 'NUL' : '/dev/null';
+}
+
+/**
+ * Determine whether Behat should run directly in the current process instead of
+ * going through parallel workers, Docker containers, or sharding.
+ *
+ * @param int                  $workers
+ * @param bool                 $docker
+ * @param array{int, int}|null $shard
+ * @param bool                 $selects_scenarios
+ * @param array<string>|null   $rerun_paths
+ * @return bool
+ */
+function wp_cli_tests_should_run_directly( $workers, $docker, $shard, $selects_scenarios, $rerun_paths ) {
+	return ( $workers < 2 && ! $docker && null === $shard )
+		|| ( $selects_scenarios && null === $rerun_paths && ! $docker );
+}
+
+/**
+ * Build the environment variables for a parallel worker.
+ *
+ * Every worker gets its own coverage report ID. Every worker beyond the first
+ * also gets its own temporary directory (across TMPDIR, TEMP and TMP so both
+ * Unix and Windows pick it up) and its own test database name.
+ *
+ * @param array<string, string> $base_env   Starting environment, such as from getenv().
+ * @param int                   $index      Zero-based worker index.
+ * @param string                $base_dir   Base directory for worker temp directories.
+ * @param string                $db_name    Base test database name.
+ * @param array{int, int}|null  $shard      Shard tuple [index, total], or null.
+ * @param bool|null             $is_windows Optional. Override Windows detection for testing.
+ * @return array<string, string>
+ */
+function wp_cli_tests_worker_env( array $base_env, $index, $base_dir, $db_name, $shard = null, $is_windows = null ) {
+	if ( null === $is_windows ) {
+		$is_windows = DIRECTORY_SEPARATOR === '\\';
+	}
+
+	$overrides = [
+		'WP_CLI_TEST_COVERAGE_ID' => ( null !== $shard ? "shard-{$shard[0]}-" : '' ) . "worker-{$index}",
+	];
+
+	if ( $index > 0 ) {
+		$separator                       = $is_windows ? '\\' : '/';
+		$worker_tmp                      = rtrim( $base_dir, '/\\' ) . $separator . "worker-{$index}";
+		$overrides['TMPDIR']             = $worker_tmp;
+		$overrides['TEMP']               = $worker_tmp;
+		$overrides['TMP']                = $worker_tmp;
+		$overrides['WP_CLI_TEST_DBNAME'] = "{$db_name}_{$index}";
+	}
+
+	if ( $is_windows ) {
+		// Windows environment variable names are case-insensitive; drop any
+		// differently-cased duplicates before applying overrides so the child
+		// process does not see stale values such as `Temp` alongside `TEMP`.
+		$override_keys = array_map( 'strtoupper', array_keys( $overrides ) );
+		foreach ( array_keys( $base_env ) as $key ) {
+			if ( in_array( strtoupper( (string) $key ), $override_keys, true ) ) {
+				unset( $base_env[ $key ] );
+			}
+		}
+	}
+
+	return array_merge( $base_env, $overrides );
 }
 
 /**
@@ -238,8 +316,8 @@ function wp_cli_tests_extract_failed_scenarios( $output ) {
 		return array_values( array_unique( $matches[1] ) );
 	}
 
-	if ( preg_match( '/--- Failed scenarios:\s*\n((?:[ \t]+\S+:\d+.*\n?)+)/', $clean, $matches ) ) {
-		$lines = preg_split( '/\n/', trim( $matches[1] ) );
+	if ( preg_match( '/--- Failed scenarios:\s*\r?\n((?:[ \t]+\S+:\d+.*\r?\n?)+)/', $clean, $matches ) ) {
+		$lines = preg_split( '/\r?\n/', trim( $matches[1] ) );
 		if ( is_array( $lines ) ) {
 			$paths = [];
 			foreach ( $lines as $line ) {
@@ -301,14 +379,122 @@ function wp_cli_tests_extract_tag_filters( array $behat_args, array $user_args, 
 }
 
 /**
+ * Build the argument vector to run Behat with the given arguments.
+ *
+ * When a worker temporary directory is provided, `-d sys_temp_dir="<dir>"` is
+ * passed to PHP so `sys_get_temp_dir()` resolves to that directory even when
+ * php.ini sets `sys_temp_dir` (which otherwise overrides TMPDIR/TEMP/TMP) or
+ * the path contains INI-special characters like `;`, `!`, `&`, or parentheses.
+ *
+ * @param array<string> $args       Arguments to pass to Behat.
+ * @param string|null   $worker_tmp Optional. Worker-specific temporary directory.
+ * @param bool          $quote_ini  Optional. Double-quote the INI value (disable only for Windows PHP < 7.4 escapeshellarg).
+ * @return array<string>
+ */
+function wp_cli_tests_behat_command_args( array $args, $worker_tmp = null, $quote_ini = true ) {
+	$command = [ PHP_BINARY ];
+
+	if ( null !== $worker_tmp && '' !== $worker_tmp ) {
+		$command[] = '-d';
+		$command[] = $quote_ini
+			? 'sys_temp_dir="' . str_replace( [ '\\', '"' ], [ '\\\\', '\\"' ], $worker_tmp ) . '"'
+			: 'sys_temp_dir=' . $worker_tmp;
+	}
+
+	$command[] = 'vendor/bin/behat';
+
+	return array_merge( $command, $args );
+}
+
+/**
+ * Build the command for proc_open() to run Behat with the given arguments.
+ *
+ * On PHP 7.4+, returns an argument array so proc_open() invokes the executable
+ * directly (via CreateProcessW on Windows) without going through cmd.exe or
+ * escapeshellarg() (which replaces `"`, `%`, and `!` with spaces on Windows).
+ * On PHP < 7.4, falls back to a quoted shell string prepared for proc_open().
+ *
+ * @param array<string> $args        Arguments to pass to Behat.
+ * @param string|null   $worker_tmp  Optional. Worker-specific temporary directory.
+ * @param bool|null     $is_windows  Optional. Override Windows detection for testing.
+ * @param string|null   $php_version Optional. Override PHP version for testing.
+ * @return array<string>|string
+ */
+function wp_cli_tests_behat_command( array $args, $worker_tmp = null, $is_windows = null, $php_version = null ) {
+	$windows = null === $is_windows ? 'Windows' === PHP_OS_FAMILY : $is_windows;
+	$version = null === $php_version ? PHP_VERSION : $php_version;
+
+	if ( version_compare( $version, '7.4', '>=' ) ) {
+		return wp_cli_tests_behat_command_args( $args, $worker_tmp, true );
+	}
+
+	// On Windows PHP < 7.4, escapeshellarg() replaces double quotes with spaces, so leave
+	// the INI value unquoted on that legacy fallback path.
+	$command_args = wp_cli_tests_behat_command_args( $args, $worker_tmp, ! $windows );
+	$command      = implode( ' ', array_map( 'escapeshellarg', $command_args ) );
+
+	return wp_cli_tests_proc_open_command( $command, $windows, $version );
+}
+
+/**
+ * Prepare a command string for proc_open().
+ *
+ * On Windows with PHP < 8.0, proc_open() passes string commands to `cmd.exe /c`
+ * without `/s`, which strips the first and last double quote when multiple
+ * quoted arguments are present. Wrapping the command in an extra pair of double
+ * quotes ensures `cmd.exe` strips only the outer wrapper. PHP 8.0+ uses
+ * `cmd.exe /s /c "..."` automatically.
+ *
+ * @param string      $command     Shell command string.
+ * @param bool|null   $is_windows  Optional. Override Windows detection for testing.
+ * @param string|null $php_version Optional. Override PHP version for testing.
+ * @return string
+ */
+function wp_cli_tests_proc_open_command( $command, $is_windows = null, $php_version = null ) {
+	if ( null === $is_windows ) {
+		$is_windows = 'Windows' === PHP_OS_FAMILY;
+	}
+
+	if ( null === $php_version ) {
+		$php_version = PHP_VERSION;
+	}
+
+	if ( $is_windows && version_compare( $php_version, '8.0', '<' ) ) {
+		return '"' . $command . '"';
+	}
+
+	return $command;
+}
+
+/**
+ * Normalize a worker exit code so a signaled or otherwise abnormally terminated
+ * worker (which PHP reports as -1) still causes the parallel runner to fail.
+ *
+ * @param int $code Exit code from proc_get_status().
+ * @return int Non-negative exit code.
+ */
+function wp_cli_tests_normalize_exit_code( $code ) {
+	return $code < 0 ? 1 : $code;
+}
+
+/**
  * Run Behat in the current process' environment and exit with its exit code.
+ *
+ * Uses proc_open() with wp_cli_tests_behat_command() (array command on PHP 7.4+,
+ * wrapped string command on Windows PHP < 7.4) rather than passthru() so Windows
+ * `cmd.exe /c` does not strip quotes or mangle special characters.
  *
  * @param array<string> $args
  */
 function wp_cli_tests_run_behat_and_exit( array $args ) {
-	$command = escapeshellarg( PHP_BINARY ) . ' vendor/bin/behat ' . implode( ' ', array_map( 'escapeshellarg', $args ) );
-	passthru( $command, $exit_code );
-	exit( $exit_code );
+	// Pass an empty descriptor spec so the child inherits stdin/stdout/stderr
+	// directly; passing the STDOUT resource rewinds fd 1 to offset 0 when stdout
+	// is redirected to a file, overwriting earlier output such as shard headers.
+	$proc = proc_open( wp_cli_tests_behat_command( $args ), [], $pipes );
+	if ( ! is_resource( $proc ) ) {
+		exit( 1 );
+	}
+	exit( proc_close( $proc ) );
 }
 
 /**
@@ -359,8 +545,59 @@ function wp_cli_tests_steps_text( array $steps ) {
  * @return array{exit_code: int, output: string}
  */
 function wp_cli_tests_run_behat_capturing( array $args ) {
-	$command = escapeshellarg( PHP_BINARY ) . ' vendor/bin/behat ' . implode( ' ', array_map( 'escapeshellarg', $args ) );
-	$proc    = proc_open(
+	$command = wp_cli_tests_behat_command( $args );
+
+	// On Windows, stream_select() does not support proc_open() pipes, so capture to a
+	// shared temporary file and emit it once the subprocess finishes.
+	if ( DIRECTORY_SEPARATOR === '\\' ) {
+		$tmp_file = tempnam( sys_get_temp_dir(), 'wp-cli-test-behat-out-' );
+		if ( false === $tmp_file ) {
+			return [
+				'exit_code' => 1,
+				'output'    => '',
+			];
+		}
+		$log_handle = fopen( $tmp_file, 'wb' );
+		if ( false === $log_handle ) {
+			unlink( $tmp_file );
+			return [
+				'exit_code' => 1,
+				'output'    => '',
+			];
+		}
+		$proc = proc_open(
+			$command,
+			[
+				0 => [ 'file', wp_cli_tests_null_device(), 'r' ],
+				1 => $log_handle,
+				2 => $log_handle,
+			],
+			$pipes
+		);
+		fclose( $log_handle );
+		if ( ! is_resource( $proc ) ) {
+			unlink( $tmp_file );
+			return [
+				'exit_code' => 1,
+				'output'    => '',
+			];
+		}
+		$exit_code = proc_close( $proc );
+		$captured  = is_file( $tmp_file ) ? (string) file_get_contents( $tmp_file ) : '';
+		if ( is_file( $tmp_file ) ) {
+			unlink( $tmp_file );
+		}
+		if ( '' !== $captured ) {
+			fwrite( STDOUT, $captured );
+		}
+
+		return [
+			'exit_code' => wp_cli_tests_normalize_exit_code( $exit_code ),
+			'output'    => $captured,
+		];
+	}
+
+	$proc = proc_open(
 		$command,
 		[
 			0 => STDIN,
@@ -412,7 +649,7 @@ function wp_cli_tests_run_behat_capturing( array $args ) {
 	$exit_code = proc_close( $proc );
 
 	return [
-		'exit_code' => $exit_code < 0 ? 1 : $exit_code,
+		'exit_code' => wp_cli_tests_normalize_exit_code( $exit_code ),
 		'output'    => $captured,
 	];
 }
@@ -464,11 +701,16 @@ function wp_cli_tests_path_aliases( $path ) {
 }
 
 /**
- * Collect the set of scenario and outline-example paths matching the given tag filters.
+ * Collect the scenario and outline-example paths matching the given tag filters.
+ *
+ * Outline header paths map to the sorted list of matched ExampleNode line numbers so callers
+ * can detect when an outline has Docker-only example rows excluded on the host even though
+ * another Examples table in the same outline remains host-compatible. Regular scenarios and
+ * individual example rows map to `true`.
  *
  * @param string               $features_folder
  * @param string|array<string> $tags            One or more Behat tag expressions.
- * @return array<string, true>
+ * @return array<string, array<int>|true>
  */
 function wp_cli_tests_collect_matching_paths( $features_folder, $tags ) {
 	$parser      = wp_cli_tests_gherkin_parser();
@@ -481,9 +723,9 @@ function wp_cli_tests_collect_matching_paths( $features_folder, $tags ) {
 	}
 
 	$paths     = [];
-	$add_entry = static function ( $file, $line ) use ( &$paths ) {
+	$add_entry = static function ( $file, $line, $value = true ) use ( &$paths ) {
 		foreach ( wp_cli_tests_path_aliases( $file ) as $alias ) {
-			$paths[ $alias . ':' . $line ] = true;
+			$paths[ $alias . ':' . $line ] = $value;
 		}
 	};
 
@@ -503,10 +745,13 @@ function wp_cli_tests_collect_matching_paths( $features_folder, $tags ) {
 				if ( ! empty( $examples ) ) {
 					$matching = wp_cli_tests_matching_outline_examples( $feature, $scenario, $filters );
 					if ( ! empty( $matching ) ) {
-						$add_entry( $file, $scenario->getLine() );
+						$example_lines = [];
 						foreach ( $matching as $example ) {
-							$add_entry( $file, $example->getLine() );
+							$example_lines[] = $example->getLine();
+							$add_entry( $file, $example->getLine(), true );
 						}
+						sort( $example_lines );
+						$add_entry( $file, $scenario->getLine(), $example_lines );
 					}
 					continue;
 				}
@@ -517,11 +762,54 @@ function wp_cli_tests_collect_matching_paths( $features_folder, $tags ) {
 					continue 2;
 				}
 			}
-			$add_entry( $file, $scenario->getLine() );
+			$add_entry( $file, $scenario->getLine(), true );
 		}
 	}
 
 	return $paths;
+}
+
+/**
+ * Return the subset of selected paths that match in Docker but are excluded (in whole or in
+ * part, such as a Scenario Outline with a Docker-only Examples table) by the host's tag filters.
+ *
+ * @param array<string> $selected_paths
+ * @param string        $features_folder
+ * @param array<string> $behat_args
+ * @param array<string> $user_args
+ * @return array<string>
+ */
+function wp_cli_tests_find_host_excluded_paths( array $selected_paths, $features_folder, array $behat_args, array $user_args ) {
+	if ( empty( $selected_paths ) ) {
+		return [];
+	}
+
+	$docker_paths = wp_cli_tests_collect_matching_paths(
+		$features_folder,
+		wp_cli_tests_extract_tag_filters( $behat_args, $user_args, true )
+	);
+	$host_paths   = wp_cli_tests_collect_matching_paths(
+		$features_folder,
+		wp_cli_tests_extract_tag_filters( $behat_args, $user_args, false )
+	);
+
+	$excluded = [];
+	foreach ( $selected_paths as $path ) {
+		if ( ! isset( $docker_paths[ $path ] ) ) {
+			continue;
+		}
+		if ( ! isset( $host_paths[ $path ] ) ) {
+			$excluded[] = $path;
+			continue;
+		}
+		if ( is_array( $docker_paths[ $path ] ) && is_array( $host_paths[ $path ] ) ) {
+			if ( array_diff( $docker_paths[ $path ], $host_paths[ $path ] ) ) {
+				$excluded[] = $path;
+			}
+		}
+	}
+
+	return array_values( array_unique( $excluded ) );
 }
 
 /**
@@ -536,26 +824,7 @@ function wp_cli_tests_collect_matching_paths( $features_folder, $tags ) {
  * @return bool
  */
 function wp_cli_tests_selection_requires_docker( array $selected_paths, $features_folder, array $behat_args, array $user_args ) {
-	if ( empty( $selected_paths ) ) {
-		return false;
-	}
-
-	$docker_paths = wp_cli_tests_collect_matching_paths(
-		$features_folder,
-		wp_cli_tests_extract_tag_filters( $behat_args, $user_args, true )
-	);
-	$host_paths   = wp_cli_tests_collect_matching_paths(
-		$features_folder,
-		wp_cli_tests_extract_tag_filters( $behat_args, $user_args, false )
-	);
-
-	foreach ( $selected_paths as $path ) {
-		if ( isset( $docker_paths[ $path ] ) && ! isset( $host_paths[ $path ] ) ) {
-			return true;
-		}
-	}
-
-	return false;
+	return ! empty( wp_cli_tests_find_host_excluded_paths( $selected_paths, $features_folder, $behat_args, $user_args ) );
 }
 
 /**
@@ -1337,33 +1606,69 @@ function wp_cli_tests_parallel_main( array $argv ) {
 	}
 
 	if ( false !== $rerun && file_exists( wp_cli_tests_failures_file() ) && $docker ) {
+		// Read the recorded failures without deleting the file yet so an early Docker
+		// preparation failure (especially under WP_CLI_TEST_DOCKER=force) never erases them.
 		$user_args   = array_values( array_diff( $user_args, [ '--rerun', '--rerun-only' ] ) );
-		$rerun_paths = array_values( array_filter( explode( "\n", (string) file_get_contents( wp_cli_tests_failures_file() ) ) ) );
-		unlink( wp_cli_tests_failures_file() );
+		$raw_lines   = preg_split( '/\r?\n/', (string) file_get_contents( wp_cli_tests_failures_file() ) );
+		$rerun_paths = is_array( $raw_lines ) ? array_values( array_filter( $raw_lines ) ) : [];
 	} elseif ( false !== $rerun && file_exists( wp_cli_tests_failures_file() ) ) {
-		$user_args = array_values( array_diff( $user_args, [ '--rerun', '--rerun-only' ] ) );
-		$failures  = wp_cli_tests_failures_file();
-		$copy      = $failures . '.' . getmypid() . '.scenarios';
-		rename( $failures, $copy );
-		register_shutdown_function(
-			static function () use ( $copy ) {
-				if ( file_exists( $copy ) ) {
-					unlink( $copy );
+		$user_args      = array_values( array_diff( $user_args, [ '--rerun', '--rerun-only' ] ) );
+		$failures       = wp_cli_tests_failures_file();
+		$raw_lines      = preg_split( '/\r?\n/', (string) file_get_contents( $failures ) );
+		$recorded_paths = is_array( $raw_lines ) ? array_values( array_filter( $raw_lines ) ) : [];
+
+		if ( empty( $recorded_paths ) ) {
+			unlink( $failures );
+		} else {
+			require_once getcwd() . '/vendor/autoload.php';
+			$features_folder = getenv( 'BEHAT_FEATURES_FOLDER' ) ?: 'features';
+			$excluded_paths  = wp_cli_tests_find_host_excluded_paths( $recorded_paths, $features_folder, $behat_args, $user_args );
+			$runnable_paths  = array_values( array_diff( $recorded_paths, $excluded_paths ) );
+
+			$exit_code    = 0;
+			$still_failed = [];
+			if ( ! empty( $runnable_paths ) ) {
+				$copy = $failures . '.' . getmypid() . '.scenarios';
+				file_put_contents( $copy, implode( "\n", $runnable_paths ) . "\n" );
+				register_shutdown_function(
+					static function () use ( $copy ) {
+						if ( file_exists( $copy ) ) {
+							unlink( $copy );
+						}
+					}
+				);
+				$result    = wp_cli_tests_run_behat_capturing( array_merge( $behat_args, $user_args, [ $copy ] ) );
+				$exit_code = $result['exit_code'];
+
+				if ( 0 !== $exit_code ) {
+					$parsed       = wp_cli_tests_extract_failed_scenarios( $result['output'] );
+					$still_failed = $parsed ? $parsed : $runnable_paths;
 				}
 			}
-		);
-		$result    = wp_cli_tests_run_behat_capturing( array_merge( $behat_args, $user_args, [ $copy ] ) );
-		$exit_code = $result['exit_code'];
 
-		if ( 0 !== $exit_code ) {
-			$still_failed = wp_cli_tests_extract_failed_scenarios( $result['output'] );
-			if ( $still_failed ) {
-				file_put_contents( $failures, implode( "\n", $still_failed ) . "\n" );
-			} elseif ( file_exists( $copy ) ) {
-				copy( $copy, $failures );
+			if ( ! empty( $excluded_paths ) ) {
+				fwrite(
+					STDERR,
+					sprintf(
+						"Error: %d recorded %s could not be rerun on the host because the host PHP environment excludes %s: %s\n",
+						count( $excluded_paths ),
+						1 === count( $excluded_paths ) ? 'failure' : 'failures',
+						1 === count( $excluded_paths ) ? 'it' : 'them',
+						implode( ', ', $excluded_paths )
+					)
+				);
+				$exit_code = max( $exit_code, 1 );
 			}
+
+			$remaining = array_values( array_unique( array_merge( $still_failed, $excluded_paths ) ) );
+			if ( ! empty( $remaining ) ) {
+				file_put_contents( $failures, implode( "\n", $remaining ) . "\n" );
+			} elseif ( 0 === $exit_code && file_exists( $failures ) ) {
+				unlink( $failures );
+			}
+
+			exit( $exit_code );
 		}
-		exit( $exit_code );
 	}
 
 	$initial_behat_tags = '';
@@ -1405,7 +1710,7 @@ function wp_cli_tests_parallel_main( array $argv ) {
 
 	$shard = $selects_scenarios || null !== $rerun_paths ? null : wp_cli_tests_shard();
 
-	if ( ( $workers < 2 && ! $docker && null === $shard ) || DIRECTORY_SEPARATOR === '\\' || ( $selects_scenarios && null === $rerun_paths && ! $docker ) ) {
+	if ( wp_cli_tests_should_run_directly( $workers, $docker, $shard, $selects_scenarios, $rerun_paths ) ) {
 		if ( ! $has_rerun_flag && file_exists( wp_cli_tests_failures_file() ) ) {
 			unlink( wp_cli_tests_failures_file() );
 		}
@@ -1449,17 +1754,20 @@ function wp_cli_tests_parallel_main( array $argv ) {
 		if ( null !== $shard ) {
 			$all_scenarios = count( $scenarios );
 			if ( ! $docker && is_string( $preselected_shard_file ) && '' !== $preselected_shard_file && is_file( $preselected_shard_file ) ) {
-				$allowed   = array_flip(
-					array_values(
-						array_filter(
-							explode( "\n", (string) file_get_contents( $preselected_shard_file ) ),
-							static function ( $line ) {
-								return '' !== $line;
-							}
+				$raw_allowed = preg_split( '/\r?\n/', (string) file_get_contents( $preselected_shard_file ) );
+				$allowed     = array_flip(
+					is_array( $raw_allowed )
+						? array_values(
+							array_filter(
+								$raw_allowed,
+								static function ( $line ) {
+									return '' !== $line;
+								}
+							)
 						)
-					)
+						: []
 				);
-				$scenarios = array_values(
+				$scenarios   = array_values(
 					array_filter(
 						$scenarios,
 						static function ( $scenario ) use ( $allowed ) {
@@ -1546,7 +1854,8 @@ function wp_cli_tests_parallel_main( array $argv ) {
 	}
 
 	// Kept between runs, so that the workers' caches stay warm and failed scenarios can be inspected.
-	$base_dir = sys_get_temp_dir() . '/wp-cli-test-parallel-' . substr( md5( (string) getcwd() ), 0, 8 );
+	$cwd      = (string) ( realpath( (string) getcwd() ) ?: getcwd() );
+	$base_dir = rtrim( sys_get_temp_dir(), '/\\' ) . DIRECTORY_SEPARATOR . 'wp-cli-test-parallel-' . substr( md5( $cwd ), 0, 8 );
 
 	// Scenarios selected through the arguments run in a single container, which selects them itself.
 	if ( $docker && $selects_scenarios && null === $rerun_paths ) {
@@ -1568,7 +1877,7 @@ function wp_cli_tests_parallel_main( array $argv ) {
 			usleep( 200000 );
 			$status = proc_get_status( $proc );
 		} while ( $status['running'] );
-		exit( $status['exitcode'] );
+		exit( wp_cli_tests_normalize_exit_code( $status['exitcode'] ) );
 	}
 
 	if ( null !== $shard ) {
@@ -1600,7 +1909,7 @@ function wp_cli_tests_parallel_main( array $argv ) {
 			mkdir( $base_dir, 0777, true );
 		}
 		$shard_paths = array_column( $scenarios, 'path' );
-		$list        = "{$base_dir}/shard.scenarios";
+		$list        = $base_dir . DIRECTORY_SEPARATOR . 'shard.scenarios';
 		file_put_contents( $list, implode( "\n", $shard_paths ) . "\n" );
 		if ( count( $scenarios ) > 0 ) {
 			$result    = wp_cli_tests_run_behat_capturing( array_merge( $all_args, [ $list ] ) );
@@ -1621,6 +1930,9 @@ function wp_cli_tests_parallel_main( array $argv ) {
 	}
 
 	if ( 0 === $workers ) {
+		if ( file_exists( wp_cli_tests_failures_file() ) ) {
+			unlink( wp_cli_tests_failures_file() );
+		}
 		exit( 0 );
 	}
 
@@ -1644,26 +1956,27 @@ function wp_cli_tests_parallel_main( array $argv ) {
 		);
 	}
 
-	$procs = [];
+	$procs       = [];
+	$exit_code   = 0;
+	$failed      = [];
+	$null_device = wp_cli_tests_null_device();
 	foreach ( $shards as $index => $paths ) {
-		$list = "{$base_dir}/worker-{$index}.scenarios";
-		file_put_contents( $list, implode( "\n", $paths ) . "\n" );
-
-		$env = getenv();
-
-		// Every worker merges the code coverage of its own scenarios into a report of its own.
-		$env['WP_CLI_TEST_COVERAGE_ID'] = ( null !== $shard ? "shard-{$shard[0]}-" : '' ) . "worker-{$index}";
-
-		if ( $index > 0 ) {
-			$env['TMPDIR']             = "{$base_dir}/worker-{$index}";
-			$env['WP_CLI_TEST_DBNAME'] = "{$db_name}_{$index}";
-			if ( ! is_dir( $env['TMPDIR'] ) ) {
-				mkdir( $env['TMPDIR'] );
-			}
+		if ( empty( $paths ) ) {
+			continue;
 		}
 
-		$output  = "{$base_dir}/worker-{$index}.log";
-		$command = escapeshellarg( PHP_BINARY ) . ' vendor/bin/behat ' . implode( ' ', array_map( 'escapeshellarg', array_merge( $all_args, [ $list ] ) ) );
+		$list = $base_dir . DIRECTORY_SEPARATOR . "worker-{$index}.scenarios";
+		file_put_contents( $list, implode( "\n", $paths ) . "\n" );
+
+		$env = wp_cli_tests_worker_env( getenv(), $index, $base_dir, $db_name, $shard );
+
+		$worker_tmp = $index > 0 ? $env['TMPDIR'] : null;
+		if ( null !== $worker_tmp && ! is_dir( $worker_tmp ) ) {
+			mkdir( $worker_tmp, 0777, true );
+		}
+
+		$output  = $base_dir . DIRECTORY_SEPARATOR . "worker-{$index}.log";
+		$command = wp_cli_tests_behat_command( array_merge( $all_args, [ $list ] ), $worker_tmp );
 
 		if ( $docker ) {
 			$name         = 'wp-cli-tests-' . substr( md5( $base_dir ), 0, 8 ) . "-{$index}";
@@ -1673,26 +1986,45 @@ function wp_cli_tests_parallel_main( array $argv ) {
 			$command      = wp_cli_tests_docker_worker_command( $name, (string) $php_image, $db_image, $mounts, array_values( $user_args ), $list );
 		}
 
+		// Open a single write handle shared by stdout and stderr so both streams
+		// share one file offset on Windows instead of overwriting each other.
+		$log_handle = fopen( $output, 'wb' );
+		if ( false === $log_handle ) {
+			fwrite( STDERR, "Error: Could not open log file for worker {$index}.\n" );
+			$exit_code = max( $exit_code, 1 );
+			$failed    = array_merge( $failed, $paths );
+			continue;
+		}
+
+		$proc = proc_open(
+			$command,
+			[
+				0 => [ 'file', $null_device, 'r' ],
+				1 => $log_handle,
+				2 => $log_handle,
+			],
+			$pipes,
+			null,
+			$env
+		);
+
+		fclose( $log_handle );
+
+		if ( ! is_resource( $proc ) ) {
+			fwrite( STDERR, "Error: Could not start worker {$index}.\n" );
+			$exit_code = max( $exit_code, 1 );
+			$failed    = array_merge( $failed, $paths );
+			continue;
+		}
+
 		$procs[ $index ] = [
-			'proc'   => proc_open(
-				$command,
-				[
-					0 => [ 'file', '/dev/null', 'r' ],
-					1 => [ 'file', $output, 'w' ],
-					2 => [ 'file', $output, 'a' ],
-				],
-				$pipes,
-				null,
-				$env
-			),
+			'proc'   => $proc,
 			'output' => $output,
 			'start'  => microtime( true ),
 		];
 	}
 
-	$exit_code = 0;
-	$failed    = [];
-	$pending   = $procs;
+	$pending = $procs;
 
 	while ( $pending ) {
 		foreach ( $pending as $index => $worker ) {
@@ -1706,7 +2038,7 @@ function wp_cli_tests_parallel_main( array $argv ) {
 			proc_close( $worker['proc'] );
 
 			$code      = $status['exitcode'];
-			$exit_code = max( $exit_code, $code );
+			$exit_code = max( $exit_code, wp_cli_tests_normalize_exit_code( $code ) );
 			$output    = (string) file_get_contents( $worker['output'] );
 
 			printf( "\n--- Worker %d (%d scenarios, %.1fs, exit code %d)\n\n%s\n", $index, count( $shards[ $index ] ), microtime( true ) - $worker['start'], $code, rtrim( $output ) );
@@ -1728,7 +2060,7 @@ function wp_cli_tests_parallel_main( array $argv ) {
 
 	if ( $failed ) {
 		file_put_contents( wp_cli_tests_failures_file(), implode( "\n", array_unique( $failed ) ) . "\n" );
-	} elseif ( file_exists( wp_cli_tests_failures_file() ) ) {
+	} elseif ( 0 === $exit_code && file_exists( wp_cli_tests_failures_file() ) ) {
 		unlink( wp_cli_tests_failures_file() );
 	}
 
