@@ -8,6 +8,10 @@ use Behat\Behat\Hook\Scope\AfterScenarioScope;
 use Behat\Behat\Hook\Scope\BeforeScenarioScope;
 use Behat\Behat\Hook\Scope\FeatureScope;
 use Behat\Behat\Hook\Scope\ScenarioScope;
+use Behat\Gherkin\Node\FeatureNode;
+use Behat\Gherkin\Node\PyStringNode;
+use Behat\Gherkin\Node\ScenarioInterface;
+use Behat\Gherkin\Node\TableNode;
 use Behat\Testwork\Hook\Scope\AfterSuiteScope;
 use Behat\Testwork\Hook\Scope\BeforeSuiteScope;
 use Behat\Behat\Hook\Scope\AfterFeatureScope;
@@ -43,6 +47,14 @@ class FeatureContext implements Context, LegacyAnnotations {
 	use GivenStepDefinitions;
 	use ThenStepDefinitions;
 	use WhenStepDefinitions;
+
+	/**
+	 * Pattern matching scenario steps or arguments that may modify or inspect
+	 * WordPress core files in place, making read-only symlinking unsafe.
+	 *
+	 * @var string
+	 */
+	private const WP_CORE_MODIFICATION_PATTERN = '/wp-includes|wp-admin|\b(?:WPINC|BLOCKS_PATH)\b|\bcore\b[^\n`]*\b(?:update|upgrade|download|verify-checksums|is-installed)\b|\bchecksum\b[^\n`]*\bcore\b|\blanguage\b[^\n`]*\bcore\b|\bcron\b[^\n`]*\b(?:event\b[^\n`]*\brun|test)\b|(?:\bwp\b|\{INVOKE_WP_CLI[^}]*\})[^\n`]*\bfind\b|\bi18n\s+make-|\bdist-archive\b/i';
 
 	/**
 	 * The result of the last command run with `When I run` or `When I try`. Lives until the end of the scenario.
@@ -602,6 +614,11 @@ class FeatureContext implements Context, LegacyAnnotations {
 			$env['TRAVIS_BUILD_DIR'] = $travis_build_dir;
 		}
 
+		$copy_core = getenv( 'WP_CLI_TEST_COPY_CORE' );
+		if ( false !== $copy_core ) {
+			$env['WP_CLI_TEST_COPY_CORE'] = $copy_core;
+		}
+
 		// Dump environment for debugging purposes, but before adding the GitHub token.
 		self::debug( 'Environment:' );
 		foreach ( $env as $key => $value ) {
@@ -660,9 +677,11 @@ class FeatureContext implements Context, LegacyAnnotations {
 	 * Get the environment variables that make the PHP processes launched by the tests cheaper.
 	 *
 	 * Xdebug is switched off unless code coverage is collected or a mode or session is requested
-	 * explicitly. The code of WP-CLI and of the project under test is kept in a file-based opcode
-	 * cache shared by all processes. Everything below the temporary directory is excluded from that
-	 * cache, as scenarios create and rewrite PHP files there and must always run the current version.
+	 * explicitly. The code of WP-CLI, the project under test, and the shared read-only WordPress
+	 * core cache (as well as any PHAR placed outside the mutable test directories) is kept in a
+	 * file-based opcode cache shared by all processes. Only the mutable per-scenario and per-suite
+	 * temporary directories are excluded from that cache, as scenarios create and rewrite PHP files
+	 * there and must always run the current version.
 	 *
 	 * Set WP_CLI_TEST_PHP_TUNING=off to launch the processes with the PHP configuration as it is.
 	 *
@@ -684,13 +703,17 @@ class FeatureContext implements Context, LegacyAnnotations {
 			return $env;
 		}
 
-		// The directories are named after the settings, so that a cache written with other settings,
-		// such as by an older version of this package, is never used, nor its configuration file.
-		$settings   = [ 'opcache.enable_cli=1', 'opcache.file_cache_only=1', 'opcache.optimization_level=0' ];
-		$key        = substr( md5( implode( "\n", $settings ) ), 0, 8 );
-		$temp_dir   = rtrim( sys_get_temp_dir(), '/' );
-		$config_dir = "{$temp_dir}/wp-cli-test-php-config-{$key}";
-		$cache_dir  = "{$temp_dir}/wp-cli-test-opcache-{$key}";
+		// The directories are named after the settings (and blacklist for the config dir), so that
+		// a cache or configuration written with other settings, such as by an older version of this
+		// package, is never reused or overwritten.
+		$settings          = [ 'opcache.enable_cli=1', 'opcache.file_cache_only=1', 'opcache.optimization_level=0' ];
+		$temp_dir          = rtrim( sys_get_temp_dir(), '/' );
+		$blacklist_entries = self::get_opcache_blacklist_entries( $temp_dir );
+		$blacklist_content = implode( "\n", $blacklist_entries ) . "\n";
+		$cache_key         = substr( md5( implode( "\n", $settings ) ), 0, 8 );
+		$config_key        = substr( md5( implode( "\n", $settings ) . "\n" . $blacklist_content ), 0, 8 );
+		$config_dir        = "{$temp_dir}/wp-cli-test-php-config-{$config_key}";
+		$cache_dir         = "{$temp_dir}/wp-cli-test-opcache-{$cache_key}";
 
 		foreach ( [ $config_dir, $cache_dir ] as $dir ) {
 			if ( ! is_dir( $dir ) && ! @mkdir( $dir, 0777, true ) && ! is_dir( $dir ) ) {
@@ -698,8 +721,10 @@ class FeatureContext implements Context, LegacyAnnotations {
 			}
 		}
 
-		$excluded = array_unique( array_filter( [ $temp_dir, realpath( $temp_dir ) ] ) );
-		file_put_contents( "{$config_dir}/opcache-blacklist.txt", implode( "/\n", $excluded ) . "/\n" );
+		$blacklist_file = "{$config_dir}/opcache-blacklist.txt";
+		if ( ! self::write_file_atomically( $blacklist_file, $blacklist_content ) ) {
+			return $env;
+		}
 
 		// The optimizer bakes in what it finds at compile time, such as whether a function exists,
 		// which differs between processes with other settings, such as disabled functions.
@@ -707,10 +732,12 @@ class FeatureContext implements Context, LegacyAnnotations {
 			$settings,
 			[
 				"opcache.file_cache={$cache_dir}",
-				"opcache.blacklist_filename={$config_dir}/opcache-blacklist.txt",
+				"opcache.blacklist_filename={$blacklist_file}",
 			]
 		);
-		file_put_contents( "{$config_dir}/wp-cli-tests.ini", implode( "\n", $ini ) . "\n" );
+		if ( ! self::write_file_atomically( "{$config_dir}/wp-cli-tests.ini", implode( "\n", $ini ) . "\n" ) ) {
+			return $env;
+		}
 
 		// Add to the directories PHP scans for configuration files rather than replacing them.
 		$scan_dirs = getenv( 'PHP_INI_SCAN_DIR' );
@@ -733,6 +760,82 @@ class FeatureContext implements Context, LegacyAnnotations {
 		$env['PHP_INI_SCAN_DIR'] = ( '' !== $scan_dirs ? $scan_dirs . PATH_SEPARATOR : '' ) . $config_dir;
 
 		return $env;
+	}
+
+	/**
+	 * Build the list of mutable temporary path prefixes to exclude from the OPcache file cache.
+	 *
+	 * Everything outside these directories — including the shared read-only WordPress core
+	 * download cache and any PHAR placed under the temporary directory — remains cacheable.
+	 *
+	 * @param string $temp_dir Path to the temporary directory.
+	 * @return array<string>
+	 */
+	private static function get_opcache_blacklist_entries( $temp_dir ): array {
+		$temp_dir  = rtrim( $temp_dir, '/' );
+		$temp_dirs = [ $temp_dir ];
+		$real_temp = realpath( $temp_dir );
+		if ( false !== $real_temp ) {
+			$real_temp = rtrim( $real_temp, '/' );
+			if ( $real_temp !== $temp_dir ) {
+				$temp_dirs[] = $real_temp;
+			}
+		}
+
+		$excluded_prefixes = [
+			'wp-cli-test-run-',
+			'wp-cli-test-suite-',
+			'wp-cli-home/',
+			'wp-cli-composer-home/',
+			'wp-cli-composer-local-',
+			'wp-cli-package-test/',
+			'wp-cli-test-core-install-cache',
+			'wp-cli-test-extension-cache/',
+			'wp-cli-test-cache/',
+			'wp-cli-test-core-zip-extract-',
+		];
+
+		$entries = [];
+		foreach ( $temp_dirs as $dir ) {
+			foreach ( $excluded_prefixes as $prefix ) {
+				$entries[] = "{$dir}/{$prefix}";
+			}
+		}
+
+		return $entries;
+	}
+
+	/**
+	 * Write a configuration file atomically if it does not yet exist with the expected contents.
+	 *
+	 * @param string $path
+	 * @param string $content
+	 * @return bool True if the file exists with the exact expected contents, false otherwise.
+	 */
+	private static function write_file_atomically( $path, $content ): bool {
+		if ( is_file( $path ) && file_get_contents( $path ) === $content ) {
+			return true;
+		}
+
+		$tmp_path = "{$path}." . getmypid() . '.' . uniqid( '', true );
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Failure is handled by returning false.
+		$written = @file_put_contents( $tmp_path, $content );
+		if ( strlen( $content ) !== $written ) {
+			if ( file_exists( $tmp_path ) ) {
+				// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup of partial temp file.
+				@unlink( $tmp_path );
+			}
+
+			return is_file( $path ) && file_get_contents( $path ) === $content;
+		}
+
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Another process may rename concurrently.
+		if ( ! @rename( $tmp_path, $path ) ) {
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup of temp file.
+			@unlink( $tmp_path );
+		}
+
+		return is_file( $path ) && file_get_contents( $path ) === $content;
 	}
 
 	/**
@@ -2101,16 +2204,137 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 	}
 
 	/**
+	 * Unlink a symbolic link (handling directory symlinks/junctions on Windows).
+	 *
+	 * @param string $path
+	 * @param bool   $throw_on_failure Throw RuntimeException if the symlink still exists after unlink.
+	 * @return bool True if the symlink was removed or no longer exists, false otherwise.
+	 */
+	private static function unlink_symlink( $path, bool $throw_on_failure = false ): bool {
+		$removed = ( Utils\is_windows() && is_dir( $path ) )
+			? @rmdir( $path )
+			: @unlink( $path );
+
+		if ( ! $removed && is_link( $path ) ) {
+			if ( $throw_on_failure ) {
+				throw new RuntimeException(
+					sprintf(
+						"Could not detach existing symlink '%s' before copying.",
+						$path
+					)
+				);
+			}
+			return false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * Ensure removing `$dir` will not traverse a symlinked ancestor into the shared core
+	 * download cache or outside the active scenario run directory.
+	 *
+	 * @param string $dir Normalized path without trailing slash.
+	 */
+	private static function assert_no_symlinked_cache_ancestor( $dir ): void {
+		$real_dir = realpath( $dir );
+		if ( false === $real_dir ) {
+			return;
+		}
+
+		$real_dir = rtrim( Path::normalize( $real_dir ), '/' );
+		$norm_dir = rtrim( Path::normalize( $dir ), '/' );
+
+		$normalize_for_compare = static function ( string $path ): string {
+			// On macOS, `/var` is a symlink to `/private/var`; treat those prefixes as equivalent.
+			$path = (string) preg_replace( '#^/private/var/#', '/var/', $path );
+			return Utils\is_windows() ? strtolower( $path ) : $path;
+		};
+
+		$dir_cmp  = $normalize_for_compare( $norm_dir );
+		$real_cmp = $normalize_for_compare( $real_dir );
+
+		// 1. If a scenario run directory is active and `$dir` is lexically inside it,
+		//    refuse to delete if a symlinked ancestor resolves outside `$run_dir`.
+		if ( null !== self::$run_dir && '' !== self::$run_dir ) {
+			$run_norm     = rtrim( Path::normalize( self::$run_dir ), '/' );
+			$run_real_raw = realpath( self::$run_dir );
+			$run_real     = false !== $run_real_raw ? rtrim( Path::normalize( $run_real_raw ), '/' ) : $run_norm;
+			$run_norm_cmp = $normalize_for_compare( $run_norm );
+			$run_real_cmp = $normalize_for_compare( $run_real );
+			$lexically_in = 0 === strpos( $dir_cmp, "{$run_norm_cmp}/" ) || 0 === strpos( $dir_cmp, "{$run_real_cmp}/" );
+			$resolved_in  = $real_cmp === $run_real_cmp || 0 === strpos( $real_cmp, "{$run_real_cmp}/" );
+
+			if ( $lexically_in && ! $resolved_in ) {
+				throw new RuntimeException(
+					sprintf(
+						"Refusing to remove directory '%s' because it resolves outside the run directory to '%s'.",
+						$dir,
+						$real_dir
+					)
+				);
+			}
+		}
+
+		// 2. Never delete through a symlinked ancestor that resolves into the active core cache directory.
+		if ( self::$cache_dir ) {
+			$cache_norm     = rtrim( Path::normalize( self::$cache_dir ), '/' );
+			$cache_real_raw = realpath( self::$cache_dir );
+			$cache_real     = false !== $cache_real_raw ? rtrim( Path::normalize( $cache_real_raw ), '/' ) : $cache_norm;
+			$cache_norm_cmp = $normalize_for_compare( $cache_norm );
+			$cache_real_cmp = $normalize_for_compare( $cache_real );
+			$resolved_in    = $real_cmp === $cache_real_cmp || 0 === strpos( $real_cmp, "{$cache_real_cmp}/" );
+			$lexically_in   = $dir_cmp === $cache_norm_cmp
+				|| $dir_cmp === $cache_real_cmp
+				|| 0 === strpos( $dir_cmp, "{$cache_norm_cmp}/" )
+				|| 0 === strpos( $dir_cmp, "{$cache_real_cmp}/" );
+
+			if ( $resolved_in && ! $lexically_in ) {
+				throw new RuntimeException(
+					sprintf(
+						"Refusing to remove directory '%s' through a symlinked ancestor pointing into the shared core cache '%s'.",
+						$dir,
+						$real_dir
+					)
+				);
+			}
+		}
+
+		// 3. Also guard against any `wp-cli-test-core-download-cache*` target even when static
+		//    `$cache_dir` is unset or points to a different WordPress version.
+		$cache_pattern = '#/wp-cli-test-core-download-cache(?:-[^/]+)?(?:/|$)#';
+		if ( 1 === preg_match( $cache_pattern, $real_cmp ) && 1 !== preg_match( $cache_pattern, $dir_cmp ) ) {
+			throw new RuntimeException(
+				sprintf(
+					"Refusing to remove directory '%s' through a symlinked ancestor pointing into the shared core cache '%s'.",
+					$dir,
+					$real_dir
+				)
+			);
+		}
+	}
+
+	/**
 	 * Remove a directory (recursive).
+	 *
+	 * Symbolic links (including symlinks to directories) are unlinked without touching
+	 * their targets. Refuses to recurse through a symlinked ancestor into the shared
+	 * WordPress core download cache or outside the active run directory.
 	 *
 	 * @param string $dir
 	 */
 	public static function remove_dir( $dir ): void {
 		$dir = Path::normalize( $dir );
 		$dir = rtrim( $dir, '/\\' );
+		if ( is_link( $dir ) ) {
+			self::unlink_symlink( $dir );
+			return;
+		}
 		if ( ! is_dir( $dir ) ) {
 			return;
 		}
+
+		self::assert_no_symlinked_cache_ancestor( $dir );
 
 		$iterator = new \RecursiveIteratorIterator(
 			new \RecursiveDirectoryIterator( $dir, \FilesystemIterator::SKIP_DOTS ),
@@ -2125,7 +2349,9 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		 * @var \SplFileInfo $file
 		 */
 		foreach ( $iterator as $file ) {
-			if ( $file->isDir() ) {
+			if ( $file->isLink() ) {
+				self::unlink_symlink( $file->getPathname() );
+			} elseif ( $file->isDir() ) {
 				@rmdir( $file->getPathname() );
 			} else {
 				@unlink( $file->getPathname() );
@@ -2154,6 +2380,9 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 	/**
 	 * Copy a directory (recursive). Destination directory must exist.
 	 *
+	 * Existing symlinks at destination paths are detached before creating directories
+	 * or copying files so copies never write through a symlink into another tree.
+	 *
 	 * @param string $src_dir
 	 * @param string $dest_dir
 	 */
@@ -2169,12 +2398,250 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		foreach ( $iterator as $item ) {
 			$dest_path = rtrim( $dest_dir, '/\\' ) . DIRECTORY_SEPARATOR . $iterator->getSubPathname();
 			if ( $item->isDir() ) {
+				if ( is_link( $dest_path ) ) {
+					self::unlink_symlink( $dest_path, true );
+				}
 				if ( ! is_dir( $dest_path ) ) {
 					mkdir( $dest_path, 0777, true );
 				}
 			} else {
+				if ( is_link( $dest_path ) ) {
+					self::unlink_symlink( $dest_path, true );
+				}
 				copy( $item->getPathname(), $dest_path );
 			}
+		}
+	}
+
+	/**
+	 * Copy a known symlink-free directory tree (such as the WordPress core download cache),
+	 * using APFS copy-on-write cloning (`cp -cR`) on macOS when available and falling back
+	 * to `copy_dir()` otherwise.
+	 *
+	 * Kept separate from `copy_dir()` because `cp -cR` preserves nested symlinks whereas
+	 * PHP's `copy_dir()` dereferences them.
+	 *
+	 * @param string $src_dir
+	 * @param string $dest_dir
+	 */
+	private static function copy_dir_cow( $src_dir, $dest_dir ): void {
+		if ( 'Darwin' === PHP_OS_FAMILY && is_dir( $src_dir ) && is_dir( $dest_dir ) ) {
+			$src_trimmed  = rtrim( $src_dir, '/' );
+			$dest_trimmed = rtrim( $dest_dir, '/' );
+			exec(
+				'cp -cR ' . escapeshellarg( "{$src_trimmed}/." ) . ' ' . escapeshellarg( "{$dest_trimmed}/" ) . ' 2>/dev/null',
+				$output,
+				$exit_code
+			);
+			if ( 0 === $exit_code ) {
+				return;
+			}
+		}
+
+		self::copy_dir( $src_dir, $dest_dir );
+	}
+
+	/**
+	 * Determine whether the given scenario (or its feature's background) might modify
+	 * or inspect WordPress core files in place, making read-only symlinking unsafe.
+	 *
+	 * @param ScenarioInterface|null $scenario
+	 * @param FeatureNode|null       $feature
+	 * @return bool
+	 */
+	private static function scenario_may_modify_wp_core( ?ScenarioInterface $scenario, ?FeatureNode $feature = null ): bool {
+		if ( null === $scenario ) {
+			return true;
+		}
+
+		$steps = $scenario->getSteps();
+		if ( null !== $feature && $feature->hasBackground() ) {
+			$background = $feature->getBackground();
+			if ( null !== $background ) {
+				$steps = array_merge( $background->getSteps(), $steps );
+			}
+		}
+
+		foreach ( $steps as $step ) {
+			if ( 1 === preg_match( self::WP_CORE_MODIFICATION_PATTERN, $step->getText() ) ) {
+				return true;
+			}
+
+			foreach ( $step->getArguments() as $argument ) {
+				if ( $argument instanceof PyStringNode ) {
+					$text = $argument->getRaw();
+				} elseif ( $argument instanceof TableNode ) {
+					$text = $argument->getTableAsString();
+				} else {
+					continue;
+				}
+
+				if ( 1 === preg_match( self::WP_CORE_MODIFICATION_PATTERN, $text ) ) {
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Determine whether `download_wp()` can symlink read-only WordPress core directories
+	 * from the shared core cache into the scenario's run directory.
+	 *
+	 * Set WP_CLI_TEST_COPY_CORE=1 to always copy all WordPress core files instead.
+	 *
+	 * @param string $subdir
+	 * @return bool
+	 */
+	private function should_symlink_wp_core( $subdir ): bool {
+		if ( Utils\is_windows() ) {
+			return false;
+		}
+
+		$copy_core = getenv( 'WP_CLI_TEST_COPY_CORE' );
+		if ( false !== $copy_core && '' !== $copy_core && ! in_array( strtolower( $copy_core ), [ '0', 'false', 'no', 'off' ], true ) ) {
+			return false;
+		}
+
+		if ( '' !== $subdir ) {
+			return false;
+		}
+
+		return ! self::scenario_may_modify_wp_core( $this->scenario, self::$feature );
+	}
+
+	/**
+	 * Copy WordPress core files from the download cache into a scenario directory.
+	 *
+	 * When `$symlink_core` is true, `wp-includes/` and `wp-admin/includes/` are symlinked
+	 * to the shared cache so PHP resolves them to the same realpath across scenarios (enabling
+	 * OPcache reuse for WordPress core) and avoids copying thousands of read-only files per
+	 * scenario. Top-level files, `wp-content/`, and the rest of `wp-admin/` are copied as usual.
+	 *
+	 * @param string $src_dir
+	 * @param string $dest_dir
+	 * @param bool   $symlink_core
+	 */
+	private static function copy_wp_core( $src_dir, $dest_dir, $symlink_core ): void {
+		$src_dir  = rtrim( $src_dir, '/\\' );
+		$dest_dir = rtrim( $dest_dir, '/\\' );
+
+		if ( ! $symlink_core ) {
+			// Detach any directory symlinks left by an earlier symlinked WP copy in the same
+			// destination so the full copy never writes into a shared core cache.
+			foreach ( [ 'wp-includes', 'wp-admin/includes' ] as $rel_path ) {
+				$candidate = "{$dest_dir}/{$rel_path}";
+				if ( is_link( $candidate ) ) {
+					self::unlink_symlink( $candidate, true );
+				}
+			}
+
+			self::copy_dir_cow( $src_dir, $dest_dir );
+			return;
+		}
+
+		$entries = scandir( $src_dir );
+		if ( false === $entries ) {
+			self::copy_dir_cow( $src_dir, $dest_dir );
+			return;
+		}
+
+		foreach ( array_diff( $entries, [ '.', '..' ] ) as $entry ) {
+			$src_path  = "{$src_dir}/{$entry}";
+			$dest_path = "{$dest_dir}/{$entry}";
+
+			if ( 'wp-includes' === $entry && is_dir( $src_path ) ) {
+				self::symlink_or_copy_dir( $src_path, $dest_path );
+			} elseif ( 'wp-admin' === $entry && is_dir( $src_path ) ) {
+				self::copy_wp_admin_with_symlinked_includes( $src_path, $dest_path );
+			} elseif ( is_dir( $src_path ) ) {
+				if ( is_link( $dest_path ) ) {
+					self::unlink_symlink( $dest_path, true );
+				}
+				if ( ! is_dir( $dest_path ) ) {
+					mkdir( $dest_path, 0777, true );
+				}
+				self::copy_dir_cow( $src_path, $dest_path );
+			} else {
+				if ( is_link( $dest_path ) ) {
+					self::unlink_symlink( $dest_path, true );
+				}
+				copy( $src_path, $dest_path );
+			}
+		}
+	}
+
+	/**
+	 * Copy `wp-admin/` while symlinking `wp-admin/includes/` to the shared core cache.
+	 *
+	 * @param string $src_admin
+	 * @param string $dest_admin
+	 */
+	private static function copy_wp_admin_with_symlinked_includes( $src_admin, $dest_admin ): void {
+		if ( is_link( $dest_admin ) ) {
+			self::unlink_symlink( $dest_admin, true );
+		}
+		if ( ! is_dir( $dest_admin ) ) {
+			mkdir( $dest_admin, 0777, true );
+		}
+
+		$entries = scandir( $src_admin );
+		if ( false === $entries ) {
+			self::copy_dir_cow( $src_admin, $dest_admin );
+			return;
+		}
+
+		foreach ( array_diff( $entries, [ '.', '..' ] ) as $entry ) {
+			$src_path  = "{$src_admin}/{$entry}";
+			$dest_path = "{$dest_admin}/{$entry}";
+
+			if ( 'includes' === $entry && is_dir( $src_path ) ) {
+				self::symlink_or_copy_dir( $src_path, $dest_path );
+			} elseif ( is_dir( $src_path ) ) {
+				if ( is_link( $dest_path ) ) {
+					self::unlink_symlink( $dest_path, true );
+				}
+				if ( ! is_dir( $dest_path ) ) {
+					mkdir( $dest_path, 0777, true );
+				}
+				self::copy_dir_cow( $src_path, $dest_path );
+			} else {
+				if ( is_link( $dest_path ) ) {
+					self::unlink_symlink( $dest_path, true );
+				}
+				copy( $src_path, $dest_path );
+			}
+		}
+	}
+
+	/**
+	 * Symlink a read-only directory into the destination, falling back to copying if symlinking
+	 * fails or if a real directory already exists at the destination.
+	 *
+	 * @param string $src_path
+	 * @param string $dest_path
+	 */
+	private static function symlink_or_copy_dir( $src_path, $dest_path ): void {
+		$real_src = realpath( $src_path );
+		$target   = false !== $real_src ? $real_src : $src_path;
+
+		if ( is_link( $dest_path ) ) {
+			if ( readlink( $dest_path ) === $target ) {
+				return;
+			}
+			self::unlink_symlink( $dest_path, true );
+		} elseif ( is_dir( $dest_path ) ) {
+			self::copy_dir_cow( $src_path, $dest_path );
+			return;
+		}
+
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Fall back to copying if symlinks are unsupported.
+		if ( ! @symlink( $target, $dest_path ) ) {
+			if ( ! is_dir( $dest_path ) ) {
+				mkdir( $dest_path, 0777, true );
+			}
+			self::copy_dir_cow( $src_path, $dest_path );
 		}
 	}
 
@@ -2212,7 +2679,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 			mkdir( $dest_dir, 0777, true /*recursive*/ );
 		}
 
-		self::copy_dir( self::$cache_dir, $dest_dir );
+		self::copy_wp_core( self::$cache_dir, $dest_dir, $this->should_symlink_wp_core( $subdir ) );
 
 		if ( ! $subdir ) {
 			$this->set_content_dir_variables( self::as_abspath_path( $dest_dir ) . '/wp-content' );
@@ -2882,7 +3349,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 						throw new RuntimeException( sprintf( "Failed to copy '%s' to '%s': %s. " . __FILE__ . ':' . __LINE__, $upd_file, $cop_file, $error['message'] ) );
 					}
 				}
-			} elseif ( is_dir( $upd_file ) ) {
+			} elseif ( is_dir( $upd_file ) && ! is_link( $upd_file ) ) {
 				self::dir_diff_copy( $upd_file, $src_file, $cop_file );
 			}
 		}
