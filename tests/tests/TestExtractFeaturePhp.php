@@ -551,6 +551,61 @@ class TestExtractFeaturePhp extends FeatureFilesTestCase {
 		$this->assertSame( $contents, file_get_contents( $feature_file ) );
 	}
 
+	public function test_extraction_preserves_mtime_of_unchanged_files_and_removes_stale_blocks(): void {
+		$this->create_feature_file(
+			'example.feature',
+			"Feature: Example\n"
+			. "  Scenario: Two blocks\n"
+			. "    Given a first.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$foo = 'bar';\n"
+			. "      \"\"\"\n"
+			. "    And a second.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$baz = 'qux';\n"
+			. "      \"\"\"\n"
+		);
+
+		$result = $this->run_script( array( 'extract', 'features', 'extracted' ) );
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+
+		$first_file  = $this->target_dir . '/example.feature_L4_E7_HASPHP.php';
+		$second_file = $this->target_dir . '/example.feature_L9_E12_HASPHP.php';
+
+		$past = time() - 3600;
+		touch( $first_file, $past );
+		touch( $second_file, $past );
+		clearstatcache();
+
+		$result = $this->run_script( array( 'extract', 'features', 'extracted' ) );
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+
+		clearstatcache();
+		$this->assertSame( $past, filemtime( $first_file ) );
+		$this->assertSame( $past, filemtime( $second_file ) );
+
+		// Remove the second block while leaving the first block unchanged.
+		$this->create_feature_file(
+			'example.feature',
+			"Feature: Example\n"
+			. "  Scenario: One block\n"
+			. "    Given a first.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$foo = 'bar';\n"
+			. "      \"\"\"\n"
+		);
+
+		$result = $this->run_script( array( 'extract', 'features', 'extracted' ) );
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+
+		clearstatcache();
+		$this->assertSame( $past, filemtime( $first_file ) );
+		$this->assertFileDoesNotExist( $second_file );
+	}
+
 	public function test_extraction_refuses_a_target_that_only_resolves_to_a_root(): void {
 		$contents = "Feature: Example\n"
 			. "  Scenario: A PHP block\n"

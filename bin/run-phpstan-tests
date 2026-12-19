@@ -56,13 +56,68 @@ do
 	fi
 done
 
+hash_string() {
+	if command -v md5sum >/dev/null 2>&1
+	then
+		printf '%s' "$1" | md5sum | cut -c1-12
+	elif command -v md5 >/dev/null 2>&1
+	then
+		printf '%s' "$1" | md5 -q | cut -c1-12
+	elif command -v shasum >/dev/null 2>&1
+	then
+		printf '%s' "$1" | shasum | cut -c1-12
+	else
+		printf '%s' "$1" | cksum | awk '{print $1 "-" $2}'
+	fi
+}
+
+write_if_changed() {
+	if [ -f "$2" ] && cmp -s "$1" "$2"
+	then
+		rm -f "$1"
+	else
+		mv "$1" "$2"
+	fi
+}
+
 if [ -d "features" ] && [ -n "$FEATURE_CONFIG" ] && [ -f "$DIR/utils/phpstan-feature-files.php" ]
 then
-	TEMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t 'feature_phpstan')
-	trap 'rm -rf "$TEMP_DIR"' EXIT HUP INT TERM
+	RUN_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t 'feature_phpstan')
+	PIDS=""
+	cleanup() {
+		for PID in $PIDS
+		do
+			kill "$PID" 2>/dev/null || true
+		done
+		rm -rf "$RUN_DIR"
+	}
+	trap cleanup EXIT HUP INT TERM
+
+	TMP_BASE="${TMPDIR:-/tmp}"
+	TMP_BASE="${TMP_BASE%/}"
+	[ -n "$TMP_BASE" ] || TMP_BASE="/"
+	PROJECT_HASH=$(hash_string "$(id -u 2>/dev/null || echo 0):$(pwd)")
+
+	# Keep extracted blocks and generated configs in a deterministic package-scoped
+	# directory so PHPStan can reuse both its DI container cache and per-batch
+	# result caches across runs without clobbering the main project's result cache.
+	if [ -n "${WP_CLI_TEST_NO_CACHE:-}" ]
+	then
+		CACHE_DIR="$RUN_DIR"
+		RESULT_CACHE_PREFIX="$RUN_DIR/result-cache"
+	else
+		CACHE_DIR="${TMP_BASE}/wp-cli-test-phpstan-features-${PROJECT_HASH}"
+		if mkdir -p "$CACHE_DIR" 2>/dev/null
+		then
+			RESULT_CACHE_PREFIX="%tmpDir%/wp-cli-test-phpstan-features-${PROJECT_HASH}"
+		else
+			CACHE_DIR="$RUN_DIR"
+			RESULT_CACHE_PREFIX="$RUN_DIR/result-cache"
+		fi
+	fi
 
 	# Results are only reported when the extraction they are based on succeeded.
-	if php "$DIR/utils/phpstan-feature-files.php" extract features "$TEMP_DIR/blocks"
+	if php "$DIR/utils/phpstan-feature-files.php" extract features "$CACHE_DIR/blocks"
 	then
 		{
 			echo "includes:"
@@ -77,39 +132,117 @@ then
 				echo "	scanDirectories:"
 				echo "		- $(pwd)/vendor/wp-cli/wp-cli"
 			fi
-		} > "$TEMP_DIR/phpstan-feature-files.neon"
+		} > "$RUN_DIR/phpstan-feature-files.neon.tmp"
+		write_if_changed "$RUN_DIR/phpstan-feature-files.neon.tmp" "$CACHE_DIR/phpstan-feature-files.neon"
+
+		BATCH_COUNT=0
+		for BATCH in "$CACHE_DIR"/blocks/batch*
+		do
+			[ -d "$BATCH" ] || continue
+			BATCH_COUNT=$((BATCH_COUNT + 1))
+		done
+
+		MAX_JOBS=1
+		if [ "$BATCH_COUNT" -gt 1 ]
+		then
+			if command -v nproc >/dev/null 2>&1
+			then
+				MAX_JOBS=$(nproc 2>/dev/null || echo 2)
+			elif command -v sysctl >/dev/null 2>&1
+			then
+				MAX_JOBS=$(sysctl -n hw.ncpu 2>/dev/null || echo 2)
+			else
+				MAX_JOBS=2
+			fi
+
+			case "$MAX_JOBS" in
+				''|*[!0-9]*) MAX_JOBS=2 ;;
+			esac
+
+			# Cap concurrency so multiple PHPStan processes do not exhaust memory.
+			if [ "$MAX_JOBS" -gt 4 ]
+			then
+				MAX_JOBS=4
+			elif [ "$MAX_JOBS" -lt 1 ]
+			then
+				MAX_JOBS=1
+			fi
+		fi
 
 		# Blocks are spread over batches that do not declare the same symbol twice,
 		# so that PHPStan does not resolve a name to another block's declaration.
-		for BATCH in "$TEMP_DIR"/blocks/batch*
+		RUNNING=0
+		for BATCH in "$CACHE_DIR"/blocks/batch*
 		do
 			[ -d "$BATCH" ] || continue
 
 			NAME="$(basename "$BATCH")"
+			BATCH_CONFIG="$CACHE_DIR/phpstan-feature-files-$NAME.neon"
 
-			vendor/bin/phpstan --memory-limit=2048M analyse \
-				--configuration="$TEMP_DIR/phpstan-feature-files.neon" \
-				--error-format=json \
-				--no-progress \
-				"$BATCH" > "$TEMP_DIR/$NAME.json" 2>"$TEMP_DIR/$NAME.stderr"
+			{
+				echo "includes:"
+				echo "	- phpstan-feature-files.neon"
+				echo "parameters:"
+				echo "	resultCachePath: ${RESULT_CACHE_PREFIX}-${NAME}.php"
+			} > "$RUN_DIR/phpstan-feature-files-$NAME.neon.tmp"
+			write_if_changed "$RUN_DIR/phpstan-feature-files-$NAME.neon.tmp" "$BATCH_CONFIG"
 
-			# The findings are reported against the feature files they came from,
-			# so PHPStan's own output is only of interest when it produced none.
-			if [ ! -s "$TEMP_DIR/$NAME.json" ] && [ -s "$TEMP_DIR/$NAME.stderr" ]
+			if [ "$BATCH_COUNT" -gt 1 ] && [ "$MAX_JOBS" -gt 1 ]
 			then
-				cat "$TEMP_DIR/$NAME.stderr" >&2
+				vendor/bin/phpstan --memory-limit=2048M analyse \
+					--configuration="$BATCH_CONFIG" \
+					--error-format=json \
+					--no-progress \
+					"$BATCH" > "$RUN_DIR/$NAME.json" 2>"$RUN_DIR/$NAME.stderr" &
+				PIDS="$PIDS $!"
+				RUNNING=$((RUNNING + 1))
+
+				if [ "$RUNNING" -ge "$MAX_JOBS" ]
+				then
+					for PID in $PIDS
+					do
+						wait "$PID" || true
+					done
+					PIDS=""
+					RUNNING=0
+				fi
+			else
+				vendor/bin/phpstan --memory-limit=2048M analyse \
+					--configuration="$BATCH_CONFIG" \
+					--error-format=json \
+					--no-progress \
+					"$BATCH" > "$RUN_DIR/$NAME.json" 2>"$RUN_DIR/$NAME.stderr" || true
+			fi
+		done
+
+		for PID in $PIDS
+		do
+			wait "$PID" || true
+		done
+		PIDS=""
+
+		# The findings are reported against the feature files they came from,
+		# so PHPStan's own output is only of interest when it produced none.
+		for BATCH in "$CACHE_DIR"/blocks/batch*
+		do
+			[ -d "$BATCH" ] || continue
+
+			NAME="$(basename "$BATCH")"
+			if [ ! -s "$RUN_DIR/$NAME.json" ] && [ -s "$RUN_DIR/$NAME.stderr" ]
+			then
+				cat "$RUN_DIR/$NAME.stderr" >&2
 			fi
 		done
 
 		# The glob stays unexpanded when no batch produced results, which is the
 		# case for a package whose feature files hold no PHP block at all. The
 		# report is still worth running, as it lists the blocks that were skipped.
-		set -- "$TEMP_DIR"/batch*.json
+		set -- "$RUN_DIR"/batch*.json
 		if [ -f "$1" ]
 		then
-			php "$DIR/utils/phpstan-feature-files.php" report "$TEMP_DIR/blocks" "$@" || EXIT_CODE=$?
+			php "$DIR/utils/phpstan-feature-files.php" report "$CACHE_DIR/blocks" "$@" || EXIT_CODE=$?
 		else
-			php "$DIR/utils/phpstan-feature-files.php" report "$TEMP_DIR/blocks" || EXIT_CODE=$?
+			php "$DIR/utils/phpstan-feature-files.php" report "$CACHE_DIR/blocks" || EXIT_CODE=$?
 		fi
 	else
 		EXIT_CODE=1

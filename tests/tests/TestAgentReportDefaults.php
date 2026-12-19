@@ -70,7 +70,11 @@ class TestAgentReportDefaults extends TestCase {
 			[ 1 => [ 'pipe', 'w' ] ],
 			$pipes,
 			$this->temp_dir,
-			[ 'PATH' => (string) getenv( 'PATH' ) ]
+			[
+				'PATH'                 => (string) getenv( 'PATH' ),
+				// Disable the default PHPCS cache flag so this test only observes report flags.
+				'WP_CLI_TEST_NO_CACHE' => '1',
+			]
 		);
 		$this->assertIsResource( $process );
 

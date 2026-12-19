@@ -262,17 +262,36 @@ function collect_blocks( array $lines ) {
 }
 
 /**
+ * Write a file only when it does not already hold the expected contents.
+ *
+ * Leaving an unchanged file untouched preserves its modification time so
+ * static analysis and code-style caches can reuse results across runs.
+ *
+ * @param string $path     File path to write.
+ * @param string $contents Expected file contents.
+ * @return bool Whether the file now holds the expected contents.
+ */
+function write_file_if_changed( $path, $contents ) {
+	if ( ! is_link( $path ) && is_file( $path ) && is_readable( $path ) && file_get_contents( $path ) === $contents ) {
+		return true;
+	}
+
+	return false !== file_put_contents( $path, $contents );
+}
+
+/**
  * Remove files of a previous extraction from the target directory.
  *
  * Only files created by this script are removed, so that an unrelated file in
  * the target directory is never lost. Directories are removed once they are
  * empty, which includes an empty directory that was already there.
  *
- * @param string $target_dir Target directory containing extracted .php files.
- * @param string $pattern    Pattern matching the names of the extracted files.
+ * @param string              $target_dir Target directory containing extracted .php files.
+ * @param string              $pattern    Pattern matching the names of the extracted files.
+ * @param array<string, true> $keep       Normalized paths of extracted files to keep.
  * @return void
  */
-function remove_extracted_files( $target_dir, $pattern ) {
+function remove_extracted_files( $target_dir, $pattern, array $keep = [] ) {
 	if ( ! is_dir( $target_dir ) ) {
 		return;
 	}
@@ -298,7 +317,7 @@ function remove_extracted_files( $target_dir, $pattern ) {
 			if ( ! $contents->valid() ) {
 				rmdir( $pathname );
 			}
-		} elseif ( preg_match( $pattern, $fileinfo->getFilename() ) ) {
+		} elseif ( preg_match( $pattern, $fileinfo->getFilename() ) && ! isset( $keep[ normalize_path( $pathname ) ] ) ) {
 			unlink( $pathname );
 		}
 	}
