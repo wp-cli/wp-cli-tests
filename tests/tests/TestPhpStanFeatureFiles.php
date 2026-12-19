@@ -734,6 +734,120 @@ class TestPhpStanFeatureFiles extends FeatureFilesTestCase {
 		$this->assertStringContainsString( 'Could not read the PHPStan results', $result['output'] );
 	}
 
+	public function test_extraction_preserves_mtime_of_unchanged_files_and_removes_deleted_blocks(): void {
+		$this->create_feature_file(
+			'example.feature',
+			"Feature: Example\n"
+			. "  Scenario: First definition\n"
+			. "    Given a first.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      class Widget {}\n"
+			. "      \"\"\"\n"
+			. "  Scenario: Second definition\n"
+			. "    Given a second.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      class Widget {}\n"
+			. "      \"\"\"\n"
+			. "  Scenario: Third block\n"
+			. "    Given a third.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$value = 1;\n"
+			. "      \"\"\"\n"
+		);
+
+		$result = $this->run_script( array( 'extract', 'features', 'extracted' ) );
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+
+		$first_file    = $this->target_dir . '/batch0/example.feature_L4_E7.php';
+		$second_file   = $this->target_dir . '/batch1/example.feature_L10_E13.php';
+		$third_file    = $this->target_dir . '/batch0/example.feature_L16_E19.php';
+		$manifest_file = $this->target_dir . '/manifest.json';
+
+		$past = time() - 3600;
+		touch( $first_file, $past );
+		touch( $second_file, $past );
+		touch( $third_file, $past );
+		touch( $manifest_file, $past );
+		clearstatcache();
+
+		// Re-extracting identical feature files leaves every extracted file and the manifest untouched.
+		$result = $this->run_script( array( 'extract', 'features', 'extracted' ) );
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+
+		clearstatcache();
+		$this->assertSame( $past, filemtime( $first_file ) );
+		$this->assertSame( $past, filemtime( $second_file ) );
+		$this->assertSame( $past, filemtime( $third_file ) );
+		$this->assertSame( $past, filemtime( $manifest_file ) );
+
+		// Keep the first block untouched, drop the conflicting second block (emptying batch1),
+		// and modify the third block at the same line range.
+		$this->create_feature_file(
+			'example.feature',
+			"Feature: Example\n"
+			. "  Scenario: First definition\n"
+			. "    Given a first.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      class Widget {}\n"
+			. "      \"\"\"\n"
+			. "  Scenario: Second definition removed\n"
+			. "    Given an empty directory\n"
+			. "\n"
+			. "\n"
+			. "\n"
+			. "\n"
+			. "  Scenario: Third block\n"
+			. "    Given a third.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$value = 2;\n"
+			. "      \"\"\"\n"
+		);
+
+		$result = $this->run_script( array( 'extract', 'features', 'extracted' ) );
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+
+		clearstatcache();
+		$this->assertSame( $past, filemtime( $first_file ) );
+		$this->assertGreaterThan( $past, (int) filemtime( $third_file ) );
+		$this->assertStringContainsString( '$value = 2;', $this->get_extracted_contents( 'batch0/example.feature_L16_E19.php' ) );
+		$this->assertFileDoesNotExist( $second_file );
+		$this->assertDirectoryDoesNotExist( $this->target_dir . '/batch1' );
+	}
+
+	public function test_extraction_refuses_to_write_through_symlink(): void {
+		if ( '\\' === DIRECTORY_SEPARATOR ) {
+			$this->markTestSkipped( 'Symlink creation requires elevated privileges on Windows.' );
+		}
+
+		$this->create_feature_file(
+			'example.feature',
+			"Feature: Example\n"
+			. "  Scenario: A PHP block\n"
+			. "    Given a test.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$foo = 'bar';\n"
+			. "      \"\"\"\n"
+		);
+
+		$outside = $this->temp_dir . '/outside.txt';
+		file_put_contents( $outside, 'original' );
+
+		mkdir( $this->target_dir . '/batch0', 0777, true );
+		symlink( $outside, $this->target_dir . '/batch0/example.feature_L4_E7.php' );
+
+		$result = $this->run_script( array( 'extract', 'features', 'extracted' ) );
+
+		$this->assertSame( 1, $result['exit_code'] );
+		$this->assertStringContainsString( 'Could not write', $result['output'] );
+		$this->assertSame( 'original', file_get_contents( $outside ) );
+	}
+
 	public function test_report_fails_without_a_manifest(): void {
 		$result = $this->run_script( array( 'report', 'extracted', 'batch0.json' ) );
 

@@ -8,6 +8,10 @@ use Behat\Behat\Hook\Scope\AfterScenarioScope;
 use Behat\Behat\Hook\Scope\BeforeScenarioScope;
 use Behat\Behat\Hook\Scope\FeatureScope;
 use Behat\Behat\Hook\Scope\ScenarioScope;
+use Behat\Gherkin\Node\FeatureNode;
+use Behat\Gherkin\Node\PyStringNode;
+use Behat\Gherkin\Node\ScenarioInterface;
+use Behat\Gherkin\Node\TableNode;
 use Behat\Testwork\Hook\Scope\AfterSuiteScope;
 use Behat\Testwork\Hook\Scope\BeforeSuiteScope;
 use Behat\Behat\Hook\Scope\AfterFeatureScope;
@@ -45,6 +49,14 @@ class FeatureContext implements Context, LegacyAnnotations {
 	use GivenStepDefinitions;
 	use ThenStepDefinitions;
 	use WhenStepDefinitions;
+
+	/**
+	 * Pattern matching scenario steps or arguments that may modify or inspect
+	 * WordPress core files in place, making read-only symlinking unsafe.
+	 *
+	 * @var string
+	 */
+	private const WP_CORE_MODIFICATION_PATTERN = '/wp-includes|wp-admin|\b(?:WPINC|BLOCKS_PATH)\b|\bcore\b[^\n`]*\b(?:update|upgrade|download|verify-checksums|is-installed)\b|\bchecksum\b[^\n`]*\bcore\b|\blanguage\b[^\n`]*\bcore\b|\bcron\b[^\n`]*\b(?:event\b[^\n`]*\brun|test)\b|(?:\bwp\b|\{INVOKE_WP_CLI[^}]*\})[^\n`]*\bfind\b|\bi18n\s+make-|\bdist-archive\b/i';
 
 	/**
 	 * The result of the last command run with `When I run` or `When I try`. Lives until the end of the scenario.
@@ -297,6 +309,21 @@ class FeatureContext implements Context, LegacyAnnotations {
 	}
 
 	/**
+	 * Per-run temporary directory for intermediate coverage files (`raw.jsonl` / `*.cov`).
+	 * Isolates each suite/worker invocation so an aborted run cannot contaminate a later one.
+	 *
+	 * @var ?string
+	 */
+	private static $coverage_run_dir = null;
+
+	/**
+	 * Path to the precomputed JSON file listing canonical project files for PCOV raw filtering.
+	 *
+	 * @var ?string
+	 */
+	private static $coverage_filter_file = null;
+
+	/**
 	 * Whether tests are currently running with code coverage collection.
 	 *
 	 * @return bool
@@ -324,6 +351,91 @@ class FeatureContext implements Context, LegacyAnnotations {
 	}
 
 	/**
+	 * Whether the installed php-code-coverage library provides a PCOV-capable driver.
+	 *
+	 * php-code-coverage v9.2+/v10+ provides Driver\Selector (which selects PCOV when available),
+	 * early v9.0–9.1 provides Driver\PcovDriver, and v7/v8 only uses Driver\Xdebug.
+	 *
+	 * @param array<string> $candidates Optional driver class names to check, used by tests.
+	 */
+	private static function coverage_driver_supports_pcov(
+		array $candidates = [
+			Selector::class,
+			'SebastianBergmann\CodeCoverage\Driver\PcovDriver',
+		]
+	): bool {
+		foreach ( $candidates as $class ) {
+			if ( class_exists( $class ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Whether code coverage collection will actually use PCOV in this runtime.
+	 *
+	 * @param bool|null $has_pcov             Optional override for whether PCOV is active, used by tests.
+	 * @param bool|null $driver_supports_pcov Optional override for driver PCOV support, used by tests.
+	 */
+	private static function will_use_pcov_coverage( ?bool $has_pcov = null, ?bool $driver_supports_pcov = null ): bool {
+		$has_pcov             = null !== $has_pcov ? $has_pcov : self::has_pcov();
+		$driver_supports_pcov = null !== $driver_supports_pcov ? $driver_supports_pcov : self::coverage_driver_supports_pcov();
+
+		return $has_pcov && $driver_supports_pcov;
+	}
+
+	/**
+	 * Instantiate a line-coverage driver compatible with the installed php-code-coverage version.
+	 *
+	 * Uses Driver\Selector on v9.2+/v10+, falls back to early v9 PcovDriver/Xdebug*Driver
+	 * constructors, and finally legacy v7/v8 Driver\Xdebug.
+	 *
+	 * @param Filter                $filter         Coverage filter to pass to v9+ drivers.
+	 * @param bool|null             $has_pcov       Optional override for whether PCOV is active, used by tests.
+	 * @param array<string, string> $driver_classes Optional class-name overrides used by tests.
+	 * @return \SebastianBergmann\CodeCoverage\Driver\Driver
+	 */
+	private static function create_coverage_driver( Filter $filter, ?bool $has_pcov = null, array $driver_classes = [] ) {
+		$selector_class = $driver_classes['selector'] ?? Selector::class;
+		if ( class_exists( $selector_class ) ) {
+			/** @var Selector $selector */
+			$selector = new $selector_class();
+			return $selector->forLineCoverage( $filter );
+		}
+
+		$has_pcov   = null !== $has_pcov ? $has_pcov : self::has_pcov();
+		$pcov_class = $driver_classes['pcov'] ?? 'SebastianBergmann\CodeCoverage\Driver\PcovDriver';
+		if ( $has_pcov && class_exists( $pcov_class ) ) {
+			/** @var \SebastianBergmann\CodeCoverage\Driver\Driver $driver */
+			$driver = new $pcov_class( $filter );
+			return $driver;
+		}
+
+		$xdebug_candidates = isset( $driver_classes['xdebug_v9'] )
+			? [ $driver_classes['xdebug_v9'] ]
+			: [
+				'SebastianBergmann\CodeCoverage\Driver\Xdebug3Driver',
+				'SebastianBergmann\CodeCoverage\Driver\Xdebug2Driver',
+				'SebastianBergmann\CodeCoverage\Driver\XdebugDriver',
+			];
+
+		foreach ( $xdebug_candidates as $xdebug_class ) {
+			if ( class_exists( $xdebug_class ) ) {
+				/** @var \SebastianBergmann\CodeCoverage\Driver\Driver $driver */
+				$driver = new $xdebug_class( $filter );
+				return $driver;
+			}
+		}
+
+		$legacy_xdebug_class = $driver_classes['xdebug_legacy'] ?? Xdebug::class;
+		/** @var \SebastianBergmann\CodeCoverage\Driver\Driver $driver */
+		$driver = new $legacy_xdebug_class();
+		return $driver;
+	}
+
+	/**
 	 * Resolve the RawCodeCoverageData class name for the installed php-code-coverage version.
 	 *
 	 * phpunit/php-code-coverage v10+ places it in the Data sub-namespace,
@@ -348,10 +460,11 @@ class FeatureContext implements Context, LegacyAnnotations {
 	}
 
 	/**
-	 * Collect the project files included in code coverage reports.
+	 * Collect the canonical project file paths included in code coverage reports.
 	 *
 	 * Matches the filter used by utils/generate-coverage.php: all PHP files under
-	 * `php/` and `src/`, plus top-level `*-command.php` files.
+	 * `php/` and `src/`, plus top-level `*-command.php` files, canonicalized with
+	 * `realpath()` to match `SebastianBergmann\CodeCoverage\Filter::includeFiles()`.
 	 *
 	 * @param string $project_dir Absolute path to the project root.
 	 * @return list<string>
@@ -371,15 +484,42 @@ class FeatureContext implements Context, LegacyAnnotations {
 					) as $file
 				) {
 					if ( $file->isFile() && 'php' === $file->getExtension() ) {
-						$files[] = $file->getPathname();
+						$resolved = realpath( $file->getPathname() );
+						if ( false !== $resolved ) {
+							$files[ $resolved ] = true;
+						}
 					}
 				}
 			} elseif ( $item->isFile() && false !== strpos( $item->getFilename(), '-command.php' ) ) {
-				$files[] = $item->getPathname();
+				$resolved = realpath( $item->getPathname() );
+				if ( false !== $resolved ) {
+					$files[ $resolved ] = true;
+				}
 			}
 		}
 
-		return $files;
+		return array_keys( $files );
+	}
+
+	/**
+	 * Return the merge priority for a raw PCOV/Xdebug line status.
+	 *
+	 * Matches `SebastianBergmann\CodeCoverage\Data\ProcessedCodeCoverageData::priorityForLine()`:
+	 * executed (`1` / positive) > dead (`-2`) > unexecuted (`-1`).
+	 *
+	 * @param int $status Line status value.
+	 * @return int
+	 */
+	private static function raw_coverage_status_priority( int $status ): int {
+		if ( $status > 0 ) {
+			return 3;
+		}
+
+		if ( -2 === $status ) {
+			return 2;
+		}
+
+		return 1;
 	}
 
 	/**
@@ -387,27 +527,36 @@ class FeatureContext implements Context, LegacyAnnotations {
 	 *
 	 * Each file contains one or more newline-delimited JSON objects mapping absolute file
 	 * paths to `[line => status]` maps (`1` executed, `-1` unexecuted, `-2` dead).
-	 * When a line appears in multiple records, the highest status wins (`1 > -1 > -2`).
+	 * When a line appears in multiple records, the highest-priority status wins (`1 > -2 > -1`).
 	 *
-	 * @param array<string> $raw_files Paths to raw coverage JSONL/JSON files.
+	 * @param array<string> $raw_files  Paths to raw coverage JSONL/JSON files.
+	 * @param callable|null $on_warning Optional warning reporter receiving a message string; defaults to STDERR.
 	 * @return array<string, array<int, int>>
 	 */
-	private static function aggregate_raw_coverage_files( array $raw_files ): array {
+	private static function aggregate_raw_coverage_files( array $raw_files, ?callable $on_warning = null ): array {
 		$merged         = [];
 		$resolved_paths = [];
+		$warn           = null !== $on_warning
+			? $on_warning
+			: static function ( string $message ): void {
+				fwrite( STDERR, $message . "\n" );
+			};
 
 		foreach ( $raw_files as $raw_file ) {
-			$handle = fopen( $raw_file, 'rb' );
+			$handle = @fopen( $raw_file, 'rb' );
 			if ( false === $handle ) {
+				$warn( sprintf( 'WP-CLI tests warning: Could not open raw coverage file %s.', $raw_file ) );
 				continue;
 			}
 
+			$file_line = 0;
 			try {
 				while ( ! feof( $handle ) ) {
 					$line = fgets( $handle );
 					if ( false === $line ) {
 						break;
 					}
+					++$file_line;
 
 					$line = trim( $line );
 					if ( '' === $line || '{}' === $line || '[]' === $line ) {
@@ -416,6 +565,7 @@ class FeatureContext implements Context, LegacyAnnotations {
 
 					$decoded = json_decode( $line, true );
 					if ( ! \is_array( $decoded ) ) {
+						$warn( sprintf( 'WP-CLI tests warning: Ignoring malformed raw coverage record in %s on line %d.', $raw_file, $file_line ) );
 						continue;
 					}
 
@@ -438,7 +588,10 @@ class FeatureContext implements Context, LegacyAnnotations {
 							$line_number = (int) $line_number;
 							$status      = (int) $status;
 
-							if ( ! isset( $merged[ $canonical_file ][ $line_number ] ) || $status > $merged[ $canonical_file ][ $line_number ] ) {
+							if (
+								! isset( $merged[ $canonical_file ][ $line_number ] )
+								|| self::raw_coverage_status_priority( $status ) > self::raw_coverage_status_priority( $merged[ $canonical_file ][ $line_number ] )
+							) {
 								$merged[ $canonical_file ][ $line_number ] = $status;
 							}
 						}
@@ -457,6 +610,11 @@ class FeatureContext implements Context, LegacyAnnotations {
 	 *
 	 * Supports both raw PCOV JSONL/JSON records (`raw.jsonl`, `*.pcov.json`) and
 	 * serialized PHPReport files (`*.cov`). Merged files are removed after reading.
+	 *
+	 * Raw PCOV records are aggregated in memory into a single `RawCodeCoverageData`
+	 * snapshot, so covered lines are recorded with binary line-coverage semantics
+	 * (`count="1"` per covered line in the Clover report rather than per-step hit counts).
+	 * Set `WP_CLI_TEST_COVERAGE_RAW=0` to use per-command `.cov` serialization instead.
 	 *
 	 * @param CodeCoverage $coverage    Target coverage collector.
 	 * @param Filter       $filter      Filter associated with `$coverage`.
@@ -509,26 +667,117 @@ class FeatureContext implements Context, LegacyAnnotations {
 		}
 	}
 
-	public static function merge_coverage_reports(): void {
+	/**
+	 * Allocate and return the unique per-run directory for intermediate coverage files.
+	 *
+	 * @param string $project_dir Project root directory.
+	 * @param bool   $create      Whether to create the directory on disk if it does not exist.
+	 * @return string
+	 */
+	private static function get_coverage_run_dir( string $project_dir, bool $create = false ): string {
+		if ( null === self::$coverage_run_dir ) {
+			$coverage_id = self::get_coverage_id();
+			$logs_dir    = $project_dir . '/build/logs';
+			$base_dir    = '' !== $coverage_id ? "{$logs_dir}/behat-{$coverage_id}" : $logs_dir;
+
+			try {
+				$token = bin2hex( random_bytes( 6 ) );
+			} catch ( \Exception $e ) {
+				$token = str_replace( '.', '', uniqid( '', true ) );
+			}
+
+			self::$coverage_run_dir = sprintf( '%s/run-%d-%s', $base_dir, (int) getmypid(), $token );
+		}
+
+		if ( $create && ! is_dir( self::$coverage_run_dir ) ) {
+			@mkdir( self::$coverage_run_dir, 0777, true );
+		}
+
+		return self::$coverage_run_dir;
+	}
+
+	/**
+	 * Precompute the canonical project file list for raw PCOV filtering once per worker run.
+	 *
+	 * @param string $project_dir      Project root directory.
+	 * @param string $coverage_run_dir Per-run coverage directory to store the filter file in.
+	 * @return string|null Path to the written filter JSON file, or null on write failure.
+	 */
+	private static function write_coverage_filter_file( string $project_dir, string $coverage_run_dir ): ?string {
+		if ( ! is_dir( $coverage_run_dir ) && ! @mkdir( $coverage_run_dir, 0777, true ) && ! is_dir( $coverage_run_dir ) ) {
+			return null;
+		}
+
+		$filter_file = "{$coverage_run_dir}/filter-files.json";
+		$encoded     = json_encode( self::get_project_coverage_files( $project_dir ), JSON_UNESCAPED_SLASHES );
+		if ( false === $encoded ) {
+			return null;
+		}
+
+		if ( ! self::write_file_atomically( $filter_file, $encoded ) ) {
+			return null;
+		}
+
+		self::$coverage_filter_file = $filter_file;
+
+		return $filter_file;
+	}
+
+	/**
+	 * Merge all intermediate coverage files collected during the current suite run
+	 * into a single Clover XML report.
+	 *
+	 * @param \SebastianBergmann\CodeCoverage\Driver\Driver|null $driver Optional coverage driver override used by tests.
+	 */
+	public static function merge_coverage_reports( $driver = null ): void {
 		if ( ! self::running_with_code_coverage() ) {
 			return;
 		}
+
+		$source_dir                 = self::$coverage_run_dir;
+		$filter_file                = self::$coverage_filter_file;
+		self::$coverage_run_dir     = null;
+		self::$coverage_filter_file = null;
 
 		// Parallel workers each merge the coverage they collected into a report of their own,
 		// as they would otherwise merge, and remove, each other's files while those are written.
 		$coverage_id = self::get_coverage_id();
 		$logs_dir    = self::$behat_run_dir . '/build/logs';
-		$source_dir  = '' !== $coverage_id ? "{$logs_dir}/behat-{$coverage_id}" : $logs_dir;
+		$base_dir    = '' !== $coverage_id ? "{$logs_dir}/behat-{$coverage_id}" : $logs_dir;
 		$report      = '' !== $coverage_id ? "{$logs_dir}/behat-coverage-{$coverage_id}.xml" : "{$logs_dir}/behat-coverage.xml";
 
-		if ( ! is_dir( $source_dir ) ) {
+		if ( null === $source_dir || ! is_dir( $source_dir ) ) {
+			return;
+		}
+
+		if ( null !== $filter_file && is_file( $filter_file ) ) {
+			@unlink( $filter_file );
+		}
+
+		$has_coverage_files = false;
+		foreach ( new DirectoryIterator( $source_dir ) as $file ) {
+			if ( ! $file->isFile() ) {
+				continue;
+			}
+
+			$filename = $file->getFilename();
+			if ( 'cov' === $file->getExtension() || 'raw.jsonl' === $filename || '.pcov.json' === substr( $filename, -10 ) ) {
+				$has_coverage_files = true;
+				break;
+			}
+		}
+
+		if ( ! $has_coverage_files ) {
+			@rmdir( $source_dir );
+			if ( $base_dir !== $logs_dir ) {
+				@rmdir( $base_dir );
+			}
 			return;
 		}
 
 		$filter   = new Filter();
 		$coverage = new CodeCoverage(
-			// Selector class was only added in v9.1 of the php-code-coverage library.
-			class_exists( Selector::class ) ? ( new Selector() )->forLineCoverage( $filter ) : ( new Xdebug() ),
+			null !== $driver ? $driver : self::create_coverage_driver( $filter ),
 			$filter
 		);
 
@@ -536,8 +785,9 @@ class FeatureContext implements Context, LegacyAnnotations {
 
 		( new Clover() )->process( $coverage, $report );
 
-		if ( $source_dir !== $logs_dir ) {
-			@rmdir( $source_dir );
+		@rmdir( $source_dir );
+		if ( $base_dir !== $logs_dir ) {
+			@rmdir( $base_dir );
 		}
 	}
 
@@ -717,10 +967,17 @@ class FeatureContext implements Context, LegacyAnnotations {
 			}
 		}
 
+		unset(
+			$env['WP_CLI_TEST_COVERAGE_DIR'],
+			$env['WP_CLI_TEST_COVERAGE_FILTER_FILE'],
+			$env['WP_CLI_TEST_COVERAGE_RAW']
+		);
+
 		if ( self::running_with_code_coverage() ) {
 			$runtime             = new Runtime();
 			$has_pcov            = $runtime->hasPCOV();
-			$has_coverage_driver = $runtime->hasXdebug() || $has_pcov;
+			$uses_pcov_coverage  = self::will_use_pcov_coverage( $has_pcov );
+			$has_coverage_driver = $runtime->hasXdebug() || $uses_pcov_coverage;
 
 			if ( ! $has_coverage_driver ) {
 				throw new RuntimeException( 'No coverage driver available. Re-run script with `--xdebug` flag, i.e. `composer behat -- --xdebug`.' );
@@ -741,11 +998,21 @@ class FeatureContext implements Context, LegacyAnnotations {
 				$env['WP_CLI_TEST_COVERAGE_ID'] = $coverage_id;
 			}
 
-			if ( $has_pcov ) {
+			$coverage_run_dir                = self::get_coverage_run_dir( self::$behat_run_dir, true );
+			$env['WP_CLI_TEST_COVERAGE_DIR'] = $coverage_run_dir;
+
+			if ( $uses_pcov_coverage ) {
 				$raw_coverage                    = getenv( 'WP_CLI_TEST_COVERAGE_RAW' );
 				$env['WP_CLI_TEST_COVERAGE_RAW'] = false !== $raw_coverage
 					? $raw_coverage
 					: ( null !== self::get_raw_coverage_data_class() ? '1' : '0' );
+
+				if ( '1' === $env['WP_CLI_TEST_COVERAGE_RAW'] ) {
+					$filter_file = self::write_coverage_filter_file( self::$behat_run_dir, $coverage_run_dir );
+					if ( null !== $filter_file ) {
+						$env['WP_CLI_TEST_COVERAGE_FILTER_FILE'] = $filter_file;
+					}
+				}
 			}
 		}
 
@@ -757,8 +1024,14 @@ class FeatureContext implements Context, LegacyAnnotations {
 		$trust_project_config               = getenv( 'WP_CLI_TRUST_PROJECT_CONFIG' );
 		$env['WP_CLI_TRUST_PROJECT_CONFIG'] = false !== $trust_project_config ? $trust_project_config : '1';
 
-		$env = array_filter(
-			array_merge( $env, self::get_php_tuning_env_variables(), self::get_xdebug_env_variables() ),
+		$tuning_env = self::get_php_tuning_env_variables();
+		$env        = array_filter(
+			array_merge(
+				$env,
+				$tuning_env,
+				self::get_sys_temp_dir_env_variables( $tuning_env ),
+				self::get_xdebug_env_variables()
+			),
 			static function ( $value ) {
 				return null !== $value;
 			}
@@ -797,6 +1070,11 @@ class FeatureContext implements Context, LegacyAnnotations {
 		$travis_build_dir = getenv( 'TRAVIS_BUILD_DIR' );
 		if ( false !== $travis_build_dir ) {
 			$env['TRAVIS_BUILD_DIR'] = $travis_build_dir;
+		}
+
+		$copy_core = getenv( 'WP_CLI_TEST_COPY_CORE' );
+		if ( false !== $copy_core ) {
+			$env['WP_CLI_TEST_COPY_CORE'] = $copy_core;
 		}
 
 		// Dump environment for debugging purposes, but before adding the GitHub token.
@@ -857,29 +1135,32 @@ class FeatureContext implements Context, LegacyAnnotations {
 	 * Get the environment variables that make the PHP processes launched by the tests cheaper.
 	 *
 	 * Xdebug is switched off unless code coverage is collected with Xdebug or a mode or session
-	 * is requested explicitly. The code of WP-CLI and of the project under test is kept in a
-	 * file-based opcode cache shared by all processes. Everything below the temporary directory
-	 * is excluded from that cache, as scenarios create and rewrite PHP files there and must
-	 * always run the current version.
+	 * is requested explicitly. The code of WP-CLI, the project under test, and the shared read-only
+	 * WordPress core cache (as well as any PHAR placed outside the mutable test directories) is kept
+	 * in a file-based opcode cache shared by all processes. Only the mutable per-scenario and
+	 * per-suite temporary directories are excluded from that cache, as scenarios create and rewrite
+	 * PHP files there and must always run the current version.
 	 *
-	 * When code coverage is collected with PCOV, PHP tuning stays enabled: PCOV works cleanly
-	 * with the unoptimized (`opcache.optimization_level=0`) file cache and benefits from both
-	 * cached opcodes and disabling Xdebug if it is also installed. Only Xdebug coverage skips
-	 * PHP tuning, as Xdebug conflicts with OPcache and needs `XDEBUG_MODE` intact.
+	 * When code coverage is collected with PCOV (and the installed php-code-coverage library
+	 * supports a PCOV driver), PHP tuning stays enabled: PCOV works cleanly with the unoptimized
+	 * (`opcache.optimization_level=0`) file cache and benefits from both cached opcodes and
+	 * disabling Xdebug if it is also installed. Coverage runs using Xdebug skip PHP tuning, as
+	 * Xdebug conflicts with OPcache and needs `XDEBUG_MODE` intact.
 	 *
 	 * Set WP_CLI_TEST_PHP_TUNING=off to launch the processes with the PHP configuration as it is.
 	 *
-	 * @param bool|null $has_pcov Optional override for whether PCOV is active, used by tests.
+	 * @param bool|null $has_pcov             Optional override for whether PCOV is active, used by tests.
+	 * @param bool|null $driver_supports_pcov Optional override for driver PCOV support, used by tests.
 	 * @return array<string, string|null> Null for variables to leave out.
 	 */
-	private static function get_php_tuning_env_variables( ?bool $has_pcov = null ): array {
+	private static function get_php_tuning_env_variables( ?bool $has_pcov = null, ?bool $driver_supports_pcov = null ): array {
 		if ( 'off' === getenv( 'WP_CLI_TEST_PHP_TUNING' ) ) {
 			return [];
 		}
 
 		$has_pcov = null !== $has_pcov ? $has_pcov : self::has_pcov();
 
-		if ( self::running_with_code_coverage() && ! $has_pcov ) {
+		if ( self::running_with_code_coverage() && ! self::will_use_pcov_coverage( $has_pcov, $driver_supports_pcov ) ) {
 			return [];
 		}
 
@@ -894,15 +1175,19 @@ class FeatureContext implements Context, LegacyAnnotations {
 			return $env;
 		}
 
-		// The directories are named after the settings, so that a cache written with other settings,
-		// such as by an older version of this package, is never used, nor its configuration file.
+		// The directories are named after the settings (and blacklist for the config dir), so that
+		// a cache or configuration written with other settings, such as by an older version of this
+		// package, is never reused or overwritten.
 		// PCOV sets ZEND_COMPILE_NO_JUMPTABLES at compile time, so keep its cache separate.
-		$settings   = [ 'opcache.enable_cli=1', 'opcache.file_cache_only=1', 'opcache.optimization_level=0' ];
-		$key_inputs = $has_pcov ? array_merge( $settings, [ 'pcov' ] ) : $settings;
-		$key        = substr( md5( implode( "\n", $key_inputs ) ), 0, 8 );
-		$temp_dir   = rtrim( sys_get_temp_dir(), '/' );
-		$config_dir = "{$temp_dir}/wp-cli-test-php-config-{$key}";
-		$cache_dir  = "{$temp_dir}/wp-cli-test-opcache-{$key}";
+		$settings          = [ 'opcache.enable_cli=1', 'opcache.file_cache_only=1', 'opcache.optimization_level=0' ];
+		$cache_key_inputs  = $has_pcov ? array_merge( $settings, [ 'pcov' ] ) : $settings;
+		$temp_dir          = rtrim( sys_get_temp_dir(), '/' );
+		$blacklist_entries = self::get_opcache_blacklist_entries( $temp_dir );
+		$blacklist_content = implode( "\n", $blacklist_entries ) . "\n";
+		$cache_key         = substr( md5( implode( "\n", $cache_key_inputs ) ), 0, 8 );
+		$config_key        = substr( md5( implode( "\n", $cache_key_inputs ) . "\n" . $blacklist_content ), 0, 8 );
+		$config_dir        = "{$temp_dir}/wp-cli-test-php-config-{$config_key}";
+		$cache_dir         = "{$temp_dir}/wp-cli-test-opcache-{$cache_key}";
 
 		foreach ( [ $config_dir, $cache_dir ] as $dir ) {
 			if ( ! is_dir( $dir ) && ! @mkdir( $dir, 0777, true ) && ! is_dir( $dir ) ) {
@@ -910,8 +1195,10 @@ class FeatureContext implements Context, LegacyAnnotations {
 			}
 		}
 
-		$excluded = array_unique( array_filter( [ $temp_dir, realpath( $temp_dir ) ] ) );
-		file_put_contents( "{$config_dir}/opcache-blacklist.txt", implode( "/\n", $excluded ) . "/\n" );
+		$blacklist_file = "{$config_dir}/opcache-blacklist.txt";
+		if ( ! self::write_file_atomically( $blacklist_file, $blacklist_content ) ) {
+			return $env;
+		}
 
 		// The optimizer bakes in what it finds at compile time, such as whether a function exists,
 		// which differs between processes with other settings, such as disabled functions.
@@ -919,32 +1206,273 @@ class FeatureContext implements Context, LegacyAnnotations {
 			$settings,
 			[
 				"opcache.file_cache={$cache_dir}",
-				"opcache.blacklist_filename={$config_dir}/opcache-blacklist.txt",
+				"opcache.blacklist_filename={$blacklist_file}",
 			]
 		);
-		file_put_contents( "{$config_dir}/wp-cli-tests.ini", implode( "\n", $ini ) . "\n" );
+		if ( ! self::write_file_atomically( "{$config_dir}/wp-cli-tests.ini", implode( "\n", $ini ) . "\n" ) ) {
+			return $env;
+		}
 
-		// Add to the directories PHP scans for configuration files rather than replacing them.
+		$base_ini = self::resolve_php_ini_scan_env();
+		if ( $base_ini['has_phprc'] ) {
+			$env['PHPRC'] = $base_ini['phprc'];
+		}
+		$env['PHP_INI_SCAN_DIR'] = ( '' !== $base_ini['scan_dirs'] ? $base_ini['scan_dirs'] . PATH_SEPARATOR : '' ) . $config_dir;
+
+		return $env;
+	}
+
+	/**
+	 * Resolve the base PHP_INI_SCAN_DIR and optional PHPRC restoration before appending
+	 * an extra scanned INI directory.
+	 *
+	 * Behat and Composer restart without Xdebug through composer/xdebug-handler, which clears
+	 * PHP_INI_SCAN_DIR and keeps the original scan dirs and PHPRC in XDEBUG_HANDLER_SETTINGS
+	 * (using "*" when a value was unset). Restoring both ensures extensions from the original
+	 * scan directories remain loaded in nested PHP processes regardless of tuning mode.
+	 *
+	 * @return array{scan_dirs: string, has_phprc: bool, phprc: string|null}
+	 */
+	private static function resolve_php_ini_scan_env(): array {
 		$scan_dirs = getenv( 'PHP_INI_SCAN_DIR' );
+		$has_phprc = false;
+		$phprc     = null;
 
-		// Behat and Composer restart without Xdebug through composer/xdebug-handler, which clears
-		// the directories, and keeps the original ones in its settings, with "*" if there were none.
-		// The configuration file it points PHPRC to holds the scanned files already, so restore that too.
 		$restart_settings = getenv( 'XDEBUG_HANDLER_SETTINGS' );
-		if ( '' === $scan_dirs && is_string( $restart_settings ) ) {
+		if ( is_string( $restart_settings ) && '' !== $restart_settings ) {
 			$restart = explode( '|', $restart_settings );
 			if ( isset( $restart[2], $restart[3] ) ) {
-				$scan_dirs    = '*' === $restart[2] ? false : $restart[2];
-				$env['PHPRC'] = '*' === $restart[3] ? null : $restart[3];
+				// composer/xdebug-handler clears PHP_INI_SCAN_DIR to "", which proc_open()
+				// drops on child launches (making getenv() return false) while PHPRC or the
+				// loaded INI still identifies the active restart INI file in $restart[0].
+				$active_restart = '' === $scan_dirs
+					|| (
+						false === $scan_dirs
+						&& '' !== $restart[0]
+						&& ( getenv( 'PHPRC' ) === $restart[0] || php_ini_loaded_file() === $restart[0] )
+					);
+				if ( $active_restart ) {
+					$scan_dirs = '*' === $restart[2] ? false : $restart[2];
+					$has_phprc = true;
+					$phprc     = '*' === $restart[3] ? null : $restart[3];
+				}
 			}
 		}
 
 		if ( false === $scan_dirs ) {
 			$scan_dirs = PHP_CONFIG_FILE_SCAN_DIR;
 		}
-		$env['PHP_INI_SCAN_DIR'] = ( '' !== $scan_dirs ? $scan_dirs . PATH_SEPARATOR : '' ) . $config_dir;
+
+		return [
+			'scan_dirs' => (string) $scan_dirs,
+			'has_phprc' => $has_phprc,
+			'phprc'     => $phprc,
+		];
+	}
+
+	/**
+	 * Pick a writable directory free of PATH_SEPARATOR and ensure the generated INI file
+	 * is written inside it, continuing through fallback candidates if an earlier candidate
+	 * is unwritable or cannot be created.
+	 *
+	 * @param string $preferred_base Usually the worker's temporary directory.
+	 * @param string $leaf_name      Subdirectory name to create inside the chosen base.
+	 * @param string $filename       INI file name inside the scan directory.
+	 * @param string $content        Exact INI file contents to ensure.
+	 * @return string|null Full path to the scan directory containing the written INI file, or null on failure.
+	 */
+	private static function write_ini_scan_file( string $preferred_base, string $leaf_name, string $filename, string $content ): ?string {
+		$candidates = [ $preferred_base ];
+
+		// Prefer the nearest non-root ancestor of $preferred_base so the scan directory
+		// stays within the caller's temporary tree whenever possible.
+		$parent = dirname( $preferred_base );
+		while ( '' !== $parent && dirname( $parent ) !== $parent ) {
+			$candidates[] = $parent;
+			$parent       = dirname( $parent );
+		}
+
+		if ( DIRECTORY_SEPARATOR === '\\' ) {
+			$local_app_data = getenv( 'LOCALAPPDATA' );
+			if ( false !== $local_app_data && '' !== $local_app_data ) {
+				$candidates[] = rtrim( $local_app_data, '/\\' ) . '\\Temp';
+			}
+			$system_root = getenv( 'SystemRoot' );
+			if ( false !== $system_root && '' !== $system_root ) {
+				$candidates[] = rtrim( $system_root, '/\\' ) . '\\Temp';
+			}
+		} else {
+			$candidates[] = '/tmp';
+			$candidates[] = '/var/tmp';
+		}
+
+		$tried = [];
+		foreach ( $candidates as $base ) {
+			$base = rtrim( $base, '/\\' );
+			if ( '' === $base || isset( $tried[ $base ] ) ) {
+				continue;
+			}
+			$tried[ $base ] = true;
+
+			$ini_dir = $base . DIRECTORY_SEPARATOR . $leaf_name;
+			if ( false !== strpos( $ini_dir, PATH_SEPARATOR ) || is_link( $ini_dir ) ) {
+				continue;
+			}
+
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Try next candidate if directory cannot be created.
+			if ( ( ! is_dir( $ini_dir ) && ! @mkdir( $ini_dir, 0700, true ) && ! is_dir( $ini_dir ) ) || is_link( $ini_dir ) ) {
+				continue;
+			}
+
+			$ini_file = $ini_dir . DIRECTORY_SEPARATOR . $filename;
+			if ( is_link( $ini_file ) ) {
+				continue;
+			}
+
+			if ( is_file( $ini_file ) ) {
+				// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Try next candidate if file cannot be read.
+				if ( @file_get_contents( $ini_file ) === $content ) {
+					return $ini_dir;
+				}
+			}
+
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Try next candidate if directory is not writable.
+			if ( strlen( $content ) === @file_put_contents( $ini_file, $content ) ) {
+				return $ini_dir;
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Propagate a process-local `sys_temp_dir` INI setting to nested PHP processes.
+	 *
+	 * Parallel workers pass `-d sys_temp_dir="<worker_tmp>"` so `sys_get_temp_dir()`
+	 * stays isolated even when the host php.ini configures `sys_temp_dir` (which takes
+	 * precedence over TMPDIR/TEMP/TMP). That `-d` flag only applies to the Behat worker
+	 * itself, so we expose the same value to spawned `wp` / PHP subprocesses via a
+	 * scanned INI directory.
+	 *
+	 * @param array<string, string|null> $tuning_env Environment variables already produced by get_php_tuning_env_variables().
+	 * @return array<string, string|null>
+	 */
+	private static function get_sys_temp_dir_env_variables( array $tuning_env ): array {
+		$configured = (string) ini_get( 'sys_temp_dir' );
+		if ( '' === $configured ) {
+			return [];
+		}
+
+		if ( false !== strpbrk( $configured, "\r\n" ) ) {
+			throw new RuntimeException( 'Cannot propagate sys_temp_dir containing newline characters to nested PHP processes.' );
+		}
+
+		$temp_dir = rtrim( sys_get_temp_dir(), '/\\' );
+		$key      = substr( md5( $configured ), 0, 8 );
+		$escaped  = str_replace( [ '\\', '"' ], [ '\\\\', '\\"' ], $configured );
+		$content  = "sys_temp_dir = \"{$escaped}\"\n";
+		$ini_dir  = self::write_ini_scan_file( $temp_dir, "wp-cli-test-php-temp-dir-{$key}", 'zz-wp-cli-tests-temp-dir.ini', $content );
+
+		if ( null === $ini_dir ) {
+			throw new RuntimeException(
+				sprintf(
+					"Could not create a writable PHP_INI_SCAN_DIR directory free of '%s' to propagate sys_temp_dir '%s'.",
+					PATH_SEPARATOR,
+					$configured
+				)
+			);
+		}
+
+		$env = [];
+		if ( isset( $tuning_env['PHP_INI_SCAN_DIR'] ) ) {
+			$scan_dirs = $tuning_env['PHP_INI_SCAN_DIR'];
+		} else {
+			$base_ini  = self::resolve_php_ini_scan_env();
+			$scan_dirs = $base_ini['scan_dirs'];
+			if ( $base_ini['has_phprc'] ) {
+				$env['PHPRC'] = $base_ini['phprc'];
+			}
+		}
+
+		$env['PHP_INI_SCAN_DIR'] = ( '' !== $scan_dirs ? $scan_dirs . PATH_SEPARATOR : '' ) . $ini_dir;
 
 		return $env;
+	}
+
+	/**
+	 * Build the list of mutable temporary path prefixes to exclude from the OPcache file cache.
+	 *
+	 * Everything outside these directories — including the shared read-only WordPress core
+	 * download cache and any PHAR placed under the temporary directory — remains cacheable.
+	 *
+	 * @param string $temp_dir Path to the temporary directory.
+	 * @return array<string>
+	 */
+	private static function get_opcache_blacklist_entries( $temp_dir ): array {
+		$temp_dir  = rtrim( $temp_dir, '/' );
+		$temp_dirs = [ $temp_dir ];
+		$real_temp = realpath( $temp_dir );
+		if ( false !== $real_temp ) {
+			$real_temp = rtrim( $real_temp, '/' );
+			if ( $real_temp !== $temp_dir ) {
+				$temp_dirs[] = $real_temp;
+			}
+		}
+
+		$excluded_prefixes = [
+			'wp-cli-test-run-',
+			'wp-cli-test-suite-',
+			'wp-cli-home/',
+			'wp-cli-composer-home/',
+			'wp-cli-composer-local-',
+			'wp-cli-package-test/',
+			'wp-cli-test-core-install-cache',
+			'wp-cli-test-extension-cache/',
+			'wp-cli-test-cache/',
+			'wp-cli-test-core-zip-extract-',
+		];
+
+		$entries = [];
+		foreach ( $temp_dirs as $dir ) {
+			foreach ( $excluded_prefixes as $prefix ) {
+				$entries[] = "{$dir}/{$prefix}";
+			}
+		}
+
+		return $entries;
+	}
+
+	/**
+	 * Write a configuration file atomically if it does not yet exist with the expected contents.
+	 *
+	 * @param string $path
+	 * @param string $content
+	 * @return bool True if the file exists with the exact expected contents, false otherwise.
+	 */
+	private static function write_file_atomically( $path, $content ): bool {
+		if ( is_file( $path ) && file_get_contents( $path ) === $content ) {
+			return true;
+		}
+
+		$tmp_path = "{$path}." . getmypid() . '.' . uniqid( '', true );
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Failure is handled by returning false.
+		$written = @file_put_contents( $tmp_path, $content );
+		if ( strlen( $content ) !== $written ) {
+			if ( file_exists( $tmp_path ) ) {
+				// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup of partial temp file.
+				@unlink( $tmp_path );
+			}
+
+			return is_file( $path ) && file_get_contents( $path ) === $content;
+		}
+
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Another process may rename concurrently.
+		if ( ! @rename( $tmp_path, $path ) ) {
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup of temp file.
+			@unlink( $tmp_path );
+		}
+
+		return is_file( $path ) && file_get_contents( $path ) === $content;
 	}
 
 	/**
@@ -1472,6 +2000,18 @@ PHP;
 	#[AfterScenario]
 	public function afterScenario( AfterScenarioScope $scope ): void {
 
+		// Remove any background processes before removing RUN_DIR, since on Windows
+		// a running process with its working directory inside RUN_DIR prevents deletion.
+		foreach ( $this->running_procs as $proc ) {
+			$status = proc_get_status( $proc );
+			self::terminate_proc( $status['pid'] );
+		}
+		$this->running_procs = [];
+
+		// Clean up temporary files created for background processes on Windows.
+		$this->cleanup_temp_files( ...$this->temp_files );
+		$this->temp_files = [];
+
 		if ( self::$run_dir ) {
 			// Remove altered WP install, unless there's an error (and we are not on CI).
 			$is_ci    = getenv( 'CI' );
@@ -1498,16 +2038,6 @@ PHP;
 		if ( isset( $env['HOME'] ) && file_exists( "{$env['HOME']}/.wp-cli/config.yml" ) ) {
 			unlink( "{$env['HOME']}/.wp-cli/config.yml" );
 		}
-
-		// Remove any background processes.
-		foreach ( $this->running_procs as $proc ) {
-			$status = proc_get_status( $proc );
-			self::terminate_proc( $status['pid'] );
-		}
-
-		// Clean up temporary files created for background processes on Windows.
-		$this->cleanup_temp_files( ...$this->temp_files );
-		$this->temp_files = [];
 
 		if ( self::$log_run_times ) {
 			self::log_run_times_after_scenario( $scope );
@@ -2313,16 +2843,137 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 	}
 
 	/**
+	 * Unlink a symbolic link (handling directory symlinks/junctions on Windows).
+	 *
+	 * @param string $path
+	 * @param bool   $throw_on_failure Throw RuntimeException if the symlink still exists after unlink.
+	 * @return bool True if the symlink was removed or no longer exists, false otherwise.
+	 */
+	private static function unlink_symlink( $path, bool $throw_on_failure = false ): bool {
+		$removed = ( Utils\is_windows() && is_dir( $path ) )
+			? @rmdir( $path )
+			: @unlink( $path );
+
+		if ( ! $removed && is_link( $path ) ) {
+			if ( $throw_on_failure ) {
+				throw new RuntimeException(
+					sprintf(
+						"Could not detach existing symlink '%s' before copying.",
+						$path
+					)
+				);
+			}
+			return false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * Ensure removing `$dir` will not traverse a symlinked ancestor into the shared core
+	 * download cache or outside the active scenario run directory.
+	 *
+	 * @param string $dir Normalized path without trailing slash.
+	 */
+	private static function assert_no_symlinked_cache_ancestor( $dir ): void {
+		$real_dir = realpath( $dir );
+		if ( false === $real_dir ) {
+			return;
+		}
+
+		$real_dir = rtrim( Path::normalize( $real_dir ), '/' );
+		$norm_dir = rtrim( Path::normalize( $dir ), '/' );
+
+		$normalize_for_compare = static function ( string $path ): string {
+			// On macOS, `/var` is a symlink to `/private/var`; treat those prefixes as equivalent.
+			$path = (string) preg_replace( '#^/private/var/#', '/var/', $path );
+			return Utils\is_windows() ? strtolower( $path ) : $path;
+		};
+
+		$dir_cmp  = $normalize_for_compare( $norm_dir );
+		$real_cmp = $normalize_for_compare( $real_dir );
+
+		// 1. If a scenario run directory is active and `$dir` is lexically inside it,
+		//    refuse to delete if a symlinked ancestor resolves outside `$run_dir`.
+		if ( null !== self::$run_dir && '' !== self::$run_dir ) {
+			$run_norm     = rtrim( Path::normalize( self::$run_dir ), '/' );
+			$run_real_raw = realpath( self::$run_dir );
+			$run_real     = false !== $run_real_raw ? rtrim( Path::normalize( $run_real_raw ), '/' ) : $run_norm;
+			$run_norm_cmp = $normalize_for_compare( $run_norm );
+			$run_real_cmp = $normalize_for_compare( $run_real );
+			$lexically_in = 0 === strpos( $dir_cmp, "{$run_norm_cmp}/" ) || 0 === strpos( $dir_cmp, "{$run_real_cmp}/" );
+			$resolved_in  = $real_cmp === $run_real_cmp || 0 === strpos( $real_cmp, "{$run_real_cmp}/" );
+
+			if ( $lexically_in && ! $resolved_in ) {
+				throw new RuntimeException(
+					sprintf(
+						"Refusing to remove directory '%s' because it resolves outside the run directory to '%s'.",
+						$dir,
+						$real_dir
+					)
+				);
+			}
+		}
+
+		// 2. Never delete through a symlinked ancestor that resolves into the active core cache directory.
+		if ( self::$cache_dir ) {
+			$cache_norm     = rtrim( Path::normalize( self::$cache_dir ), '/' );
+			$cache_real_raw = realpath( self::$cache_dir );
+			$cache_real     = false !== $cache_real_raw ? rtrim( Path::normalize( $cache_real_raw ), '/' ) : $cache_norm;
+			$cache_norm_cmp = $normalize_for_compare( $cache_norm );
+			$cache_real_cmp = $normalize_for_compare( $cache_real );
+			$resolved_in    = $real_cmp === $cache_real_cmp || 0 === strpos( $real_cmp, "{$cache_real_cmp}/" );
+			$lexically_in   = $dir_cmp === $cache_norm_cmp
+				|| $dir_cmp === $cache_real_cmp
+				|| 0 === strpos( $dir_cmp, "{$cache_norm_cmp}/" )
+				|| 0 === strpos( $dir_cmp, "{$cache_real_cmp}/" );
+
+			if ( $resolved_in && ! $lexically_in ) {
+				throw new RuntimeException(
+					sprintf(
+						"Refusing to remove directory '%s' through a symlinked ancestor pointing into the shared core cache '%s'.",
+						$dir,
+						$real_dir
+					)
+				);
+			}
+		}
+
+		// 3. Also guard against any `wp-cli-test-core-download-cache*` target even when static
+		//    `$cache_dir` is unset or points to a different WordPress version.
+		$cache_pattern = '#/wp-cli-test-core-download-cache(?:-[^/]+)?(?:/|$)#';
+		if ( 1 === preg_match( $cache_pattern, $real_cmp ) && 1 !== preg_match( $cache_pattern, $dir_cmp ) ) {
+			throw new RuntimeException(
+				sprintf(
+					"Refusing to remove directory '%s' through a symlinked ancestor pointing into the shared core cache '%s'.",
+					$dir,
+					$real_dir
+				)
+			);
+		}
+	}
+
+	/**
 	 * Remove a directory (recursive).
+	 *
+	 * Symbolic links (including symlinks to directories) are unlinked without touching
+	 * their targets. Refuses to recurse through a symlinked ancestor into the shared
+	 * WordPress core download cache or outside the active run directory.
 	 *
 	 * @param string $dir
 	 */
 	public static function remove_dir( $dir ): void {
 		$dir = Path::normalize( $dir );
 		$dir = rtrim( $dir, '/\\' );
+		if ( is_link( $dir ) ) {
+			self::unlink_symlink( $dir );
+			return;
+		}
 		if ( ! is_dir( $dir ) ) {
 			return;
 		}
+
+		self::assert_no_symlinked_cache_ancestor( $dir );
 
 		$iterator = new \RecursiveIteratorIterator(
 			new \RecursiveDirectoryIterator( $dir, \FilesystemIterator::SKIP_DOTS ),
@@ -2337,7 +2988,9 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		 * @var \SplFileInfo $file
 		 */
 		foreach ( $iterator as $file ) {
-			if ( $file->isDir() ) {
+			if ( $file->isLink() ) {
+				self::unlink_symlink( $file->getPathname() );
+			} elseif ( $file->isDir() ) {
 				@rmdir( $file->getPathname() );
 			} else {
 				@unlink( $file->getPathname() );
@@ -2355,7 +3008,20 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 	 * @param string $dir
 	 */
 	private static function remove_dir_in_background( $dir ): void {
-		if ( Utils\is_windows() || ! is_dir( $dir ) ) {
+		if ( ! is_dir( $dir ) ) {
+			return;
+		}
+
+		if ( Utils\is_windows() ) {
+			$win_dir = str_replace( '/', '\\', rtrim( Path::normalize( $dir ), '/\\' ) );
+			// PHP's escapeshellarg() replaces `!` and `%` with spaces on Windows, which
+			// would pass a different path to `rmdir` and leave the original directory behind.
+			if ( false === strpbrk( $win_dir, '!%' ) ) {
+				$handle = popen( 'start /B "" cmd /c rmdir /s /q ' . escapeshellarg( $win_dir ) . ' < NUL > NUL 2>&1', 'r' );
+				if ( false !== $handle && 0 === pclose( $handle ) ) {
+					return;
+				}
+			}
 			self::remove_dir( $dir );
 			return;
 		}
@@ -2365,6 +3031,9 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 
 	/**
 	 * Copy a directory (recursive). Destination directory must exist.
+	 *
+	 * Existing symlinks at destination paths are detached before creating directories
+	 * or copying files so copies never write through a symlink into another tree.
 	 *
 	 * @param string $src_dir
 	 * @param string $dest_dir
@@ -2381,12 +3050,250 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		foreach ( $iterator as $item ) {
 			$dest_path = rtrim( $dest_dir, '/\\' ) . DIRECTORY_SEPARATOR . $iterator->getSubPathname();
 			if ( $item->isDir() ) {
+				if ( is_link( $dest_path ) ) {
+					self::unlink_symlink( $dest_path, true );
+				}
 				if ( ! is_dir( $dest_path ) ) {
 					mkdir( $dest_path, 0777, true );
 				}
 			} else {
+				if ( is_link( $dest_path ) ) {
+					self::unlink_symlink( $dest_path, true );
+				}
 				copy( $item->getPathname(), $dest_path );
 			}
+		}
+	}
+
+	/**
+	 * Copy a known symlink-free directory tree (such as the WordPress core download cache),
+	 * using APFS copy-on-write cloning (`cp -cR`) on macOS when available and falling back
+	 * to `copy_dir()` otherwise.
+	 *
+	 * Kept separate from `copy_dir()` because `cp -cR` preserves nested symlinks whereas
+	 * PHP's `copy_dir()` dereferences them.
+	 *
+	 * @param string $src_dir
+	 * @param string $dest_dir
+	 */
+	private static function copy_dir_cow( $src_dir, $dest_dir ): void {
+		if ( 'Darwin' === PHP_OS_FAMILY && is_dir( $src_dir ) && is_dir( $dest_dir ) ) {
+			$src_trimmed  = rtrim( $src_dir, '/' );
+			$dest_trimmed = rtrim( $dest_dir, '/' );
+			exec(
+				'cp -cR ' . escapeshellarg( "{$src_trimmed}/." ) . ' ' . escapeshellarg( "{$dest_trimmed}/" ) . ' 2>/dev/null',
+				$output,
+				$exit_code
+			);
+			if ( 0 === $exit_code ) {
+				return;
+			}
+		}
+
+		self::copy_dir( $src_dir, $dest_dir );
+	}
+
+	/**
+	 * Determine whether the given scenario (or its feature's background) might modify
+	 * or inspect WordPress core files in place, making read-only symlinking unsafe.
+	 *
+	 * @param ScenarioInterface|null $scenario
+	 * @param FeatureNode|null       $feature
+	 * @return bool
+	 */
+	private static function scenario_may_modify_wp_core( ?ScenarioInterface $scenario, ?FeatureNode $feature = null ): bool {
+		if ( null === $scenario ) {
+			return true;
+		}
+
+		$steps = $scenario->getSteps();
+		if ( null !== $feature && $feature->hasBackground() ) {
+			$background = $feature->getBackground();
+			if ( null !== $background ) {
+				$steps = array_merge( $background->getSteps(), $steps );
+			}
+		}
+
+		foreach ( $steps as $step ) {
+			if ( 1 === preg_match( self::WP_CORE_MODIFICATION_PATTERN, $step->getText() ) ) {
+				return true;
+			}
+
+			foreach ( $step->getArguments() as $argument ) {
+				if ( $argument instanceof PyStringNode ) {
+					$text = $argument->getRaw();
+				} elseif ( $argument instanceof TableNode ) {
+					$text = $argument->getTableAsString();
+				} else {
+					continue;
+				}
+
+				if ( 1 === preg_match( self::WP_CORE_MODIFICATION_PATTERN, $text ) ) {
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Determine whether `download_wp()` can symlink read-only WordPress core directories
+	 * from the shared core cache into the scenario's run directory.
+	 *
+	 * Set WP_CLI_TEST_COPY_CORE=1 to always copy all WordPress core files instead.
+	 *
+	 * @param string $subdir
+	 * @return bool
+	 */
+	private function should_symlink_wp_core( $subdir ): bool {
+		if ( Utils\is_windows() ) {
+			return false;
+		}
+
+		$copy_core = getenv( 'WP_CLI_TEST_COPY_CORE' );
+		if ( false !== $copy_core && '' !== $copy_core && ! in_array( strtolower( $copy_core ), [ '0', 'false', 'no', 'off' ], true ) ) {
+			return false;
+		}
+
+		if ( '' !== $subdir ) {
+			return false;
+		}
+
+		return ! self::scenario_may_modify_wp_core( $this->scenario, self::$feature );
+	}
+
+	/**
+	 * Copy WordPress core files from the download cache into a scenario directory.
+	 *
+	 * When `$symlink_core` is true, `wp-includes/` and `wp-admin/includes/` are symlinked
+	 * to the shared cache so PHP resolves them to the same realpath across scenarios (enabling
+	 * OPcache reuse for WordPress core) and avoids copying thousands of read-only files per
+	 * scenario. Top-level files, `wp-content/`, and the rest of `wp-admin/` are copied as usual.
+	 *
+	 * @param string $src_dir
+	 * @param string $dest_dir
+	 * @param bool   $symlink_core
+	 */
+	private static function copy_wp_core( $src_dir, $dest_dir, $symlink_core ): void {
+		$src_dir  = rtrim( $src_dir, '/\\' );
+		$dest_dir = rtrim( $dest_dir, '/\\' );
+
+		if ( ! $symlink_core ) {
+			// Detach any directory symlinks left by an earlier symlinked WP copy in the same
+			// destination so the full copy never writes into a shared core cache.
+			foreach ( [ 'wp-includes', 'wp-admin/includes' ] as $rel_path ) {
+				$candidate = "{$dest_dir}/{$rel_path}";
+				if ( is_link( $candidate ) ) {
+					self::unlink_symlink( $candidate, true );
+				}
+			}
+
+			self::copy_dir_cow( $src_dir, $dest_dir );
+			return;
+		}
+
+		$entries = scandir( $src_dir );
+		if ( false === $entries ) {
+			self::copy_dir_cow( $src_dir, $dest_dir );
+			return;
+		}
+
+		foreach ( array_diff( $entries, [ '.', '..' ] ) as $entry ) {
+			$src_path  = "{$src_dir}/{$entry}";
+			$dest_path = "{$dest_dir}/{$entry}";
+
+			if ( 'wp-includes' === $entry && is_dir( $src_path ) ) {
+				self::symlink_or_copy_dir( $src_path, $dest_path );
+			} elseif ( 'wp-admin' === $entry && is_dir( $src_path ) ) {
+				self::copy_wp_admin_with_symlinked_includes( $src_path, $dest_path );
+			} elseif ( is_dir( $src_path ) ) {
+				if ( is_link( $dest_path ) ) {
+					self::unlink_symlink( $dest_path, true );
+				}
+				if ( ! is_dir( $dest_path ) ) {
+					mkdir( $dest_path, 0777, true );
+				}
+				self::copy_dir_cow( $src_path, $dest_path );
+			} else {
+				if ( is_link( $dest_path ) ) {
+					self::unlink_symlink( $dest_path, true );
+				}
+				copy( $src_path, $dest_path );
+			}
+		}
+	}
+
+	/**
+	 * Copy `wp-admin/` while symlinking `wp-admin/includes/` to the shared core cache.
+	 *
+	 * @param string $src_admin
+	 * @param string $dest_admin
+	 */
+	private static function copy_wp_admin_with_symlinked_includes( $src_admin, $dest_admin ): void {
+		if ( is_link( $dest_admin ) ) {
+			self::unlink_symlink( $dest_admin, true );
+		}
+		if ( ! is_dir( $dest_admin ) ) {
+			mkdir( $dest_admin, 0777, true );
+		}
+
+		$entries = scandir( $src_admin );
+		if ( false === $entries ) {
+			self::copy_dir_cow( $src_admin, $dest_admin );
+			return;
+		}
+
+		foreach ( array_diff( $entries, [ '.', '..' ] ) as $entry ) {
+			$src_path  = "{$src_admin}/{$entry}";
+			$dest_path = "{$dest_admin}/{$entry}";
+
+			if ( 'includes' === $entry && is_dir( $src_path ) ) {
+				self::symlink_or_copy_dir( $src_path, $dest_path );
+			} elseif ( is_dir( $src_path ) ) {
+				if ( is_link( $dest_path ) ) {
+					self::unlink_symlink( $dest_path, true );
+				}
+				if ( ! is_dir( $dest_path ) ) {
+					mkdir( $dest_path, 0777, true );
+				}
+				self::copy_dir_cow( $src_path, $dest_path );
+			} else {
+				if ( is_link( $dest_path ) ) {
+					self::unlink_symlink( $dest_path, true );
+				}
+				copy( $src_path, $dest_path );
+			}
+		}
+	}
+
+	/**
+	 * Symlink a read-only directory into the destination, falling back to copying if symlinking
+	 * fails or if a real directory already exists at the destination.
+	 *
+	 * @param string $src_path
+	 * @param string $dest_path
+	 */
+	private static function symlink_or_copy_dir( $src_path, $dest_path ): void {
+		$real_src = realpath( $src_path );
+		$target   = false !== $real_src ? $real_src : $src_path;
+
+		if ( is_link( $dest_path ) ) {
+			if ( readlink( $dest_path ) === $target ) {
+				return;
+			}
+			self::unlink_symlink( $dest_path, true );
+		} elseif ( is_dir( $dest_path ) ) {
+			self::copy_dir_cow( $src_path, $dest_path );
+			return;
+		}
+
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Fall back to copying if symlinks are unsupported.
+		if ( ! @symlink( $target, $dest_path ) ) {
+			if ( ! is_dir( $dest_path ) ) {
+				mkdir( $dest_path, 0777, true );
+			}
+			self::copy_dir_cow( $src_path, $dest_path );
 		}
 	}
 
@@ -2424,7 +3331,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 			mkdir( $dest_dir, 0777, true /*recursive*/ );
 		}
 
-		self::copy_dir( self::$cache_dir, $dest_dir );
+		self::copy_wp_core( self::$cache_dir, $dest_dir, $this->should_symlink_wp_core( $subdir ) );
 
 		if ( ! $subdir ) {
 			$this->set_content_dir_variables( self::as_abspath_path( $dest_dir ) . '/wp-content' );
@@ -3094,7 +4001,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 						throw new RuntimeException( sprintf( "Failed to copy '%s' to '%s': %s. " . __FILE__ . ':' . __LINE__, $upd_file, $cop_file, $error['message'] ) );
 					}
 				}
-			} elseif ( is_dir( $upd_file ) ) {
+			} elseif ( is_dir( $upd_file ) && ! is_link( $upd_file ) ) {
 				self::dir_diff_copy( $upd_file, $src_file, $cop_file );
 			}
 		}

@@ -370,15 +370,10 @@ done
 # to be allowed to create, as set up by "composer prepare-tests".
 PARALLEL="${WP_CLI_TEST_PARALLEL-}"
 
-case "$(uname -s)" in
-	MINGW*|MSYS*|CYGWIN*) PARALLEL="";;
-esac
-
-
 # A rerun after a parallel run covers exactly the scenarios that failed in it, which only the
 # parallel runner knows, whether or not WP_CLI_TEST_PARALLEL is set for the rerun as well.
 for arg in "$@"; do
-	if [ "$arg" = "--rerun" ] && [ -f "${TMPDIR:-/tmp}/wp-cli-test-parallel-failures.scenarios" ]; then
+	if [ "$arg" = "--rerun" ] && php -r 'exit( file_exists( rtrim( sys_get_temp_dir(), "/\\" ) . DIRECTORY_SEPARATOR . "wp-cli-test-parallel-failures.scenarios" ) ? 0 : 1 );'; then
 		exec php "$WP_CLI_TESTS_ROOT"/utils/behat-parallel.php 1 --snippets-for="WP_CLI\Tests\Context\FeatureContext" "${FORMAT_ARGS[@]}" "$BEHAT_TAGS" --strict "${BEHAT_EXTRA_ARGS[@]}" -- "$@"
 	fi
 done

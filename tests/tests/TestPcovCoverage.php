@@ -21,12 +21,18 @@ class TestPcovCoverage extends TestCase {
 
 	const VARIABLES = [
 		'WP_CLI_TEST_COVERAGE',
+		'WP_CLI_TEST_COVERAGE_DIR',
+		'WP_CLI_TEST_COVERAGE_ID',
+		'WP_CLI_TEST_COVERAGE_FILTER_FILE',
+		'WP_CLI_TEST_COVERAGE_RAW',
 		'WP_CLI_TEST_PHP_TUNING',
 		'XDEBUG_MODE',
 		'XDEBUG_SESSION',
 		'XDEBUG_CONFIG',
 		'PHP_INI_SCAN_DIR',
 		'XDEBUG_HANDLER_SETTINGS',
+		'BEHAT_FEATURE_TITLE',
+		'BEHAT_SCENARIO_TITLE',
 	];
 
 	/**
@@ -63,18 +69,43 @@ class TestPcovCoverage extends TestCase {
 
 	/**
 	 * @param bool|null $has_pcov
+	 * @param bool|null $driver_supports_pcov
 	 * @return array<string, string|null>
 	 */
-	private function get_php_tuning_env_variables( ?bool $has_pcov = null ): array {
+	private function get_php_tuning_env_variables( ?bool $has_pcov = null, ?bool $driver_supports_pcov = null ): array {
 		$get_variables = Closure::bind(
-			static function ( ?bool $pcov ): array {
-				return FeatureContext::get_php_tuning_env_variables( $pcov );
+			static function ( ?bool $pcov, ?bool $driver_pcov ): array {
+				return FeatureContext::get_php_tuning_env_variables( $pcov, $driver_pcov );
 			},
 			null,
 			FeatureContext::class
 		);
 
-		return $get_variables( $has_pcov );
+		return $get_variables( $has_pcov, $driver_supports_pcov );
+	}
+
+	/**
+	 * @param Filter                $filter
+	 * @param bool|null             $has_pcov
+	 * @param array<string, string> $driver_classes
+	 * @return object
+	 */
+	private function create_coverage_driver( Filter $filter, ?bool $has_pcov = null, array $driver_classes = [] ) {
+		$factory = Closure::bind(
+			static function ( Filter $flt, ?bool $pcov, array $classes ) {
+				return FeatureContext::create_coverage_driver( $flt, $pcov, $classes );
+			},
+			null,
+			FeatureContext::class
+		);
+
+		return $factory( $filter, $has_pcov, $driver_classes );
+	}
+
+	private function load_generate_coverage_helpers(): void {
+		putenv( 'BEHAT_FEATURE_TITLE' );
+		putenv( 'BEHAT_SCENARIO_TITLE' );
+		require_once dirname( __DIR__, 2 ) . '/utils/generate-coverage.php';
 	}
 
 	/**
@@ -113,18 +144,19 @@ class TestPcovCoverage extends TestCase {
 
 	/**
 	 * @param array<string> $raw_files
+	 * @param callable|null $on_warning
 	 * @return array<string, array<int, int>>
 	 */
-	private function aggregate_raw_coverage_files( array $raw_files ): array {
+	private function aggregate_raw_coverage_files( array $raw_files, ?callable $on_warning = null ): array {
 		$aggregator = Closure::bind(
-			static function ( array $files ): array {
-				return FeatureContext::aggregate_raw_coverage_files( $files );
+			static function ( array $files, ?callable $warn ): array {
+				return FeatureContext::aggregate_raw_coverage_files( $files, $warn );
 			},
 			null,
 			FeatureContext::class
 		);
 
-		return $aggregator( $raw_files );
+		return $aggregator( $raw_files, $on_warning );
 	}
 
 	private function merge_coverage_directory( CodeCoverage $coverage, Filter $filter, string $source_dir, string $project_dir ): void {
@@ -171,7 +203,7 @@ class TestPcovCoverage extends TestCase {
 	public function test_php_tuning_stays_enabled_during_pcov_coverage(): void {
 		putenv( 'WP_CLI_TEST_COVERAGE=true' );
 
-		$env = $this->get_php_tuning_env_variables( true );
+		$env = $this->get_php_tuning_env_variables( true, true );
 
 		$this->assertArrayHasKey( 'XDEBUG_MODE', $env );
 		$this->assertSame( 'off', $env['XDEBUG_MODE'] );
@@ -190,24 +222,101 @@ class TestPcovCoverage extends TestCase {
 		}
 	}
 
+	public function test_php_tuning_is_skipped_when_coverage_driver_does_not_support_pcov(): void {
+		putenv( 'WP_CLI_TEST_COVERAGE=true' );
+
+		// Legacy php-code-coverage v7/v8 selects Xdebug even if PCOV is loaded, so tuning must stay off.
+		$this->assertSame( [], $this->get_php_tuning_env_variables( true, false ) );
+	}
+
+	public function test_create_coverage_driver_supports_early_v9_and_legacy_v7_v8(): void {
+		$filter = new Filter();
+
+		$pcov_stub = new class( $filter ) {
+			/** @var Filter */
+			public $filter;
+
+			public function __construct( Filter $filter ) {
+				$this->filter = $filter;
+			}
+		};
+
+		$xdebug_v9_stub = new class( $filter ) {
+			/** @var Filter */
+			public $filter;
+
+			public function __construct( Filter $filter ) {
+				$this->filter = $filter;
+			}
+		};
+
+		$xdebug_legacy_stub = new class() {
+		};
+
+		$pcov_class          = get_class( $pcov_stub );
+		$xdebug_v9_class     = get_class( $xdebug_v9_stub );
+		$xdebug_legacy_class = get_class( $xdebug_legacy_stub );
+
+		// Early v9 (no Selector) with PCOV enabled selects PcovDriver($filter).
+		$driver = $this->create_coverage_driver(
+			$filter,
+			true,
+			[
+				'selector'      => 'WP_CLI\Tests\MissingSelector',
+				'pcov'          => $pcov_class,
+				'xdebug_v9'     => $xdebug_v9_class,
+				'xdebug_legacy' => $xdebug_legacy_class,
+			]
+		);
+		$this->assertInstanceOf( $pcov_class, $driver );
+		$this->assertSame( $filter, $driver->filter );
+
+		// Early v9 (no Selector) without PCOV selects Xdebug*Driver($filter).
+		$driver = $this->create_coverage_driver(
+			$filter,
+			false,
+			[
+				'selector'      => 'WP_CLI\Tests\MissingSelector',
+				'pcov'          => $pcov_class,
+				'xdebug_v9'     => $xdebug_v9_class,
+				'xdebug_legacy' => $xdebug_legacy_class,
+			]
+		);
+		$this->assertInstanceOf( $xdebug_v9_class, $driver );
+		$this->assertSame( $filter, $driver->filter );
+
+		// Legacy v7/v8 (no Selector, no v9 drivers) selects zero-arg Driver\Xdebug.
+		$driver = $this->create_coverage_driver(
+			$filter,
+			true,
+			[
+				'selector'      => 'WP_CLI\Tests\MissingSelector',
+				'pcov'          => 'WP_CLI\Tests\MissingPcovDriver',
+				'xdebug_v9'     => 'WP_CLI\Tests\MissingXdebugDriver',
+				'xdebug_legacy' => $xdebug_legacy_class,
+			]
+		);
+		$this->assertInstanceOf( $xdebug_legacy_class, $driver );
+	}
+
 	public function test_php_tuning_is_skipped_during_xdebug_coverage(): void {
 		putenv( 'WP_CLI_TEST_COVERAGE=true' );
 
-		$this->assertSame( [], $this->get_php_tuning_env_variables( false ) );
+		$this->assertSame( [], $this->get_php_tuning_env_variables( false, true ) );
 	}
 
 	public function test_php_tuning_can_be_disabled_during_pcov_coverage(): void {
 		putenv( 'WP_CLI_TEST_COVERAGE=1' );
 		putenv( 'WP_CLI_TEST_PHP_TUNING=off' );
 
-		$this->assertSame( [], $this->get_php_tuning_env_variables( true ) );
+		$this->assertSame( [], $this->get_php_tuning_env_variables( true, true ) );
 	}
 
 	public function test_php_tuning_preserves_explicit_xdebug_mode_during_pcov_coverage(): void {
 		putenv( 'WP_CLI_TEST_COVERAGE=1' );
 		putenv( 'XDEBUG_MODE=debug' );
 
-		$env = $this->get_php_tuning_env_variables( true );
+		$env = $this->get_php_tuning_env_variables( true, true );
 
 		$this->assertArrayNotHasKey( 'XDEBUG_MODE', $env );
 
@@ -283,6 +392,7 @@ class TestPcovCoverage extends TestCase {
 					11 => 1,
 					12 => -2,
 					13 => -2,
+					15 => -1,
 				],
 			],
 			[
@@ -290,7 +400,8 @@ class TestPcovCoverage extends TestCase {
 					10 => 1,
 					11 => -1,
 					12 => -1,
-					13 => -2,
+					13 => -1,
+					15 => -2,
 				],
 				'/proj/src/B.php' => [
 					5 => -1,
@@ -327,6 +438,7 @@ class TestPcovCoverage extends TestCase {
 					11 => 1,
 					12 => 1,
 					13 => -2,
+					15 => -2,
 					14 => -2,
 				],
 				'/proj/src/B.php' => [
@@ -335,6 +447,365 @@ class TestPcovCoverage extends TestCase {
 			],
 			$merged
 		);
+	}
+
+	public function test_dead_line_precedence_matches_php_report_clover_output(): void {
+		$raw_data_class = $this->get_raw_coverage_data_class();
+		if ( null === $raw_data_class ) {
+			$this->markTestSkipped( 'Installed php-code-coverage does not provide RawCodeCoverageData.' );
+		}
+
+		$project_dir   = $this->create_sample_project();
+		$covered       = (string) realpath( "{$project_dir}/src/Covered.php" );
+		$project_files = $this->get_project_coverage_files( $project_dir );
+
+		$process_runs = [
+			[
+				$covered => [
+					8  => 1,
+					9  => -1,
+					12 => -2,
+				],
+			],
+			[
+				$covered => [
+					8  => -2,
+					9  => -2,
+					12 => -1,
+				],
+			],
+		];
+
+		// Legacy PHPReport path.
+		$cov_dir = $this->make_temp_dir( 'wp-cli-test-dead-legacy-' );
+		foreach ( $process_runs as $index => $raw_lines ) {
+			$proc_filter = new Filter();
+			$proc_filter->includeFiles( $project_files );
+			$proc_coverage = new CodeCoverage( $this->createStub( Driver::class ), $proc_filter );
+			/** @var \SebastianBergmann\CodeCoverage\Data\RawCodeCoverageData $raw_data */
+			$raw_data = $raw_data_class::fromXdebugWithoutPathCoverage( $raw_lines );
+			$proc_coverage->append( $raw_data, "Dead - {$index}" );
+			( new PHPReport() )->process( $proc_coverage, "{$cov_dir}/run-{$index}.cov" );
+		}
+
+		$legacy_filter   = new Filter();
+		$legacy_coverage = new CodeCoverage( $this->createStub( Driver::class ), $legacy_filter );
+		$this->merge_coverage_directory( $legacy_coverage, $legacy_filter, $cov_dir, $project_dir );
+		$legacy_xml = ( new Clover() )->process( $legacy_coverage );
+
+		// Raw JSONL path.
+		$raw_dir  = $this->make_temp_dir( 'wp-cli-test-dead-raw-' );
+		$raw_file = "{$raw_dir}/raw.jsonl";
+		foreach ( $process_runs as $raw_lines ) {
+			file_put_contents( $raw_file, "\n" . json_encode( $raw_lines, JSON_UNESCAPED_SLASHES ) . "\n", FILE_APPEND | LOCK_EX );
+		}
+
+		$raw_filter   = new Filter();
+		$raw_coverage = new CodeCoverage( $this->createStub( Driver::class ), $raw_filter );
+		$this->merge_coverage_directory( $raw_coverage, $raw_filter, $raw_dir, $project_dir );
+		$raw_xml = ( new Clover() )->process( $raw_coverage );
+
+		$this->assertSame(
+			$this->normalize_clover_xml( $legacy_xml ),
+			$this->normalize_clover_xml( $raw_xml )
+		);
+	}
+
+	public function test_truncated_raw_jsonl_record_preserves_subsequent_valid_record_and_reports_warning(): void {
+		$this->load_generate_coverage_helpers();
+
+		$dir      = $this->make_temp_dir( 'wp-cli-test-pcov-trunc-' );
+		$raw_file = "{$dir}/raw.jsonl";
+
+		// Simulate a process dying mid-write without a trailing newline.
+		file_put_contents( $raw_file, '{"/proj/src/Truncated.php":{"1":1' );
+
+		$write_warnings = [];
+		$ok             = wp_cli_tests_coverage_append_raw_record(
+			$raw_file,
+			[
+				'/proj/src/Valid.php' => [
+					4 => 1,
+					5 => -1,
+				],
+			],
+			static function ( string $message ) use ( &$write_warnings ): void {
+				$write_warnings[] = $message;
+			}
+		);
+
+		$this->assertTrue( $ok );
+		$this->assertSame( [], $write_warnings );
+
+		$read_warnings = [];
+		$merged        = $this->aggregate_raw_coverage_files(
+			[ $raw_file ],
+			static function ( string $message ) use ( &$read_warnings ): void {
+				$read_warnings[] = $message;
+			}
+		);
+
+		$this->assertSame(
+			[
+				'/proj/src/Valid.php' => [
+					4 => 1,
+					5 => -1,
+				],
+			],
+			$merged
+		);
+		$this->assertCount( 1, $read_warnings );
+		$this->assertStringContainsString( 'malformed raw coverage record', $read_warnings[0] );
+
+		// Writing into a non-existent directory must report failure and emit a warning.
+		$fail_warnings = [];
+		$failed        = wp_cli_tests_coverage_append_raw_record(
+			"{$dir}/missing/raw.jsonl",
+			[ '/proj/src/Valid.php' => [ 4 => 1 ] ],
+			static function ( string $message ) use ( &$fail_warnings ): void {
+				$fail_warnings[] = $message;
+			}
+		);
+		$this->assertFalse( $failed );
+		$this->assertCount( 1, $fail_warnings );
+		$this->assertStringContainsString( 'Failed to write raw coverage data', $fail_warnings[0] );
+	}
+
+	public function test_symlinked_source_file_matches_php_report_filtering_and_clover_output(): void {
+		if ( Utils\is_windows() ) {
+			$this->markTestSkipped( 'Symlink tests require elevated privileges on Windows.' );
+		}
+
+		$this->load_generate_coverage_helpers();
+
+		$project_dir  = $this->create_sample_project();
+		$external_dir = $this->make_temp_dir( 'wp-cli-test-pcov-ext-' );
+		$external_php = "{$external_dir}/External.php";
+		file_put_contents(
+			$external_php,
+			<<<'PHP'
+<?php
+
+function sample_external_linked(): int {
+	$val = 7;
+	return $val;
+}
+
+PHP
+		);
+		symlink( $external_php, "{$project_dir}/src/Linked.php" );
+
+		$canonical_external = (string) realpath( $external_php );
+		$ignored            = (string) realpath( "{$project_dir}/tests/Ignored.php" );
+
+		$waiting = [ $canonical_external, $ignored ];
+
+		// Test precomputed filter file path.
+		$filter_file = "{$project_dir}/filter-files.json";
+		file_put_contents( $filter_file, (string) json_encode( $this->get_project_coverage_files( $project_dir ), JSON_UNESCAPED_SLASHES ) );
+
+		$this->assertSame(
+			[ $canonical_external ],
+			wp_cli_tests_coverage_filter_waiting_files( $waiting, $project_dir, $filter_file )
+		);
+
+		// Test standalone fallback discovery without precomputed filter file.
+		$this->assertSame(
+			[ $canonical_external ],
+			wp_cli_tests_coverage_filter_waiting_files( $waiting, $project_dir )
+		);
+
+		$raw_data_class = $this->get_raw_coverage_data_class();
+		if ( null === $raw_data_class ) {
+			return;
+		}
+
+		$raw_lines = [
+			$canonical_external => [
+				4 => 1,
+				5 => 1,
+			],
+		];
+
+		$raw_dir = $this->make_temp_dir( 'wp-cli-test-pcov-sym-raw-' );
+		wp_cli_tests_coverage_append_raw_record( "{$raw_dir}/raw.jsonl", $raw_lines );
+
+		$raw_filter   = new Filter();
+		$raw_coverage = new CodeCoverage( $this->createStub( Driver::class ), $raw_filter );
+		$this->merge_coverage_directory( $raw_coverage, $raw_filter, $raw_dir, $project_dir );
+		$raw_xml = ( new Clover() )->process( $raw_coverage );
+
+		$this->assertStringContainsString( $canonical_external, $raw_xml );
+		$line_coverage = $raw_coverage->getData()->lineCoverage();
+		$this->assertArrayHasKey( $canonical_external, $line_coverage );
+		$this->assertNotEmpty( $line_coverage[ $canonical_external ][4] );
+	}
+
+	public function test_empty_project_filter_retains_all_waiting_files_like_pcov_driver(): void {
+		$this->load_generate_coverage_helpers();
+
+		// Project with no php/, src/, or *-command.php files.
+		$project_dir = $this->make_temp_dir( 'wp-cli-test-pcov-empty-proj-' );
+		mkdir( "{$project_dir}/lib", 0777, true );
+		$custom_file = "{$project_dir}/lib/Custom.php";
+		file_put_contents(
+			$custom_file,
+			<<<'PHP'
+<?php
+
+function sample_custom_lib(): bool {
+	return true;
+}
+
+PHP
+		);
+		$canonical_custom = (string) realpath( $custom_file );
+
+		$this->assertSame( [], $this->get_project_coverage_files( $project_dir ) );
+
+		// Both precomputed empty filter JSON and standalone discovery must retain all waiting files.
+		$filter_file = "{$project_dir}/filter-files.json";
+		file_put_contents( $filter_file, '[]' );
+
+		$this->assertSame(
+			[ $canonical_custom ],
+			wp_cli_tests_coverage_filter_waiting_files( [ $canonical_custom ], $project_dir, $filter_file )
+		);
+		$this->assertSame(
+			[ $canonical_custom ],
+			wp_cli_tests_coverage_filter_waiting_files( [ $canonical_custom ], $project_dir )
+		);
+
+		$raw_data_class = $this->get_raw_coverage_data_class();
+		if ( null === $raw_data_class ) {
+			return;
+		}
+
+		$raw_dir = $this->make_temp_dir( 'wp-cli-test-pcov-empty-raw-' );
+		wp_cli_tests_coverage_append_raw_record(
+			"{$raw_dir}/raw.jsonl",
+			[
+				$canonical_custom => [
+					4 => 1,
+				],
+			]
+		);
+
+		$raw_filter   = new Filter();
+		$raw_coverage = new CodeCoverage( $this->createStub( Driver::class ), $raw_filter );
+		$this->merge_coverage_directory( $raw_coverage, $raw_filter, $raw_dir, $project_dir );
+		$raw_xml = ( new Clover() )->process( $raw_coverage );
+
+		$this->assertStringContainsString( $canonical_custom, $raw_xml );
+	}
+
+	public function test_interrupted_run_artifacts_do_not_contaminate_subsequent_run(): void {
+		$raw_data_class = $this->get_raw_coverage_data_class();
+		if ( null === $raw_data_class ) {
+			$this->markTestSkipped( 'Installed php-code-coverage does not provide RawCodeCoverageData.' );
+		}
+
+		$this->load_generate_coverage_helpers();
+
+		$project_dir = $this->create_sample_project();
+		$covered     = (string) realpath( "{$project_dir}/src/Covered.php" );
+		$logs_dir    = "{$project_dir}/build/logs";
+
+		// Simulate artifacts left behind by an earlier aborted run (both root and orphaned run dir).
+		mkdir( "{$logs_dir}/run-99999-aborted", 0777, true );
+		wp_cli_tests_coverage_append_raw_record(
+			"{$logs_dir}/raw.jsonl",
+			[
+				$covered => [
+					21 => 1,
+				],
+			]
+		);
+		wp_cli_tests_coverage_append_raw_record(
+			"{$logs_dir}/run-99999-aborted/raw.jsonl",
+			[
+				$covered => [
+					21 => 1,
+				],
+			]
+		);
+
+		putenv( 'WP_CLI_TEST_COVERAGE=true' );
+
+		$setup_run = Closure::bind(
+			static function ( string $proj ): array {
+				$prev_behat_dir                   = FeatureContext::$behat_run_dir;
+				$prev_run_dir                     = FeatureContext::$coverage_run_dir;
+				$prev_filter_file                 = FeatureContext::$coverage_filter_file;
+				FeatureContext::$behat_run_dir    = $proj;
+				FeatureContext::$coverage_run_dir = null;
+				$run_dir                          = FeatureContext::get_coverage_run_dir( $proj, true );
+				$filter_file                      = FeatureContext::write_coverage_filter_file( $proj, $run_dir );
+				return [ $run_dir, $filter_file, $prev_behat_dir, $prev_run_dir, $prev_filter_file ];
+			},
+			null,
+			FeatureContext::class
+		);
+
+		$restore_run = Closure::bind(
+			static function ( $prev_behat_dir, $prev_run_dir, $prev_filter_file ): void {
+				FeatureContext::$behat_run_dir        = $prev_behat_dir;
+				FeatureContext::$coverage_run_dir     = $prev_run_dir;
+				FeatureContext::$coverage_filter_file = $prev_filter_file;
+			},
+			null,
+			FeatureContext::class
+		);
+
+		list( $run_dir, $filter_file, $prev_behat_dir, $prev_run_dir, $prev_filter_file ) = $setup_run( $project_dir );
+
+		try {
+			$this->assertNotSame( $logs_dir, $run_dir );
+			$this->assertDirectoryExists( $run_dir );
+			$this->assertNotNull( $filter_file );
+			$this->assertFileExists( (string) $filter_file );
+
+			// Verify generate-coverage's dir resolver honors WP_CLI_TEST_COVERAGE_DIR.
+			putenv( "WP_CLI_TEST_COVERAGE_DIR={$run_dir}" );
+			$this->assertSame( $run_dir, wp_cli_tests_coverage_resolve_dir( $project_dir ) );
+
+			// Current run only covers line 8-9, NOT line 21 from the aborted run.
+			wp_cli_tests_coverage_append_raw_record(
+				"{$run_dir}/raw.jsonl",
+				[
+					$covered => [
+						8  => 1,
+						9  => 1,
+						12 => -1,
+						21 => -1,
+					],
+				]
+			);
+
+			FeatureContext::merge_coverage_reports( $this->createStub( Driver::class ) );
+
+			$report = "{$logs_dir}/behat-coverage.xml";
+			$this->assertFileExists( $report );
+			$this->assertDirectoryDoesNotExist( $run_dir );
+
+			$xml = (string) file_get_contents( $report );
+			$doc = new DOMDocument();
+			$doc->loadXML( $xml );
+
+			$covered_counts = [];
+			foreach ( $doc->getElementsByTagName( 'file' ) as $file_node ) {
+				if ( $file_node->getAttribute( 'name' ) === $covered ) {
+					foreach ( $file_node->getElementsByTagName( 'line' ) as $line_node ) {
+						$covered_counts[ (int) $line_node->getAttribute( 'num' ) ] = (int) $line_node->getAttribute( 'count' );
+					}
+				}
+			}
+
+			$this->assertSame( 1, $covered_counts[8] ?? null );
+			$this->assertSame( 0, $covered_counts[21] ?? null );
+		} finally {
+			$restore_run( $prev_behat_dir, $prev_run_dir, $prev_filter_file );
+		}
 	}
 
 	public function test_raw_pcov_merging_matches_php_report_clover_output(): void {

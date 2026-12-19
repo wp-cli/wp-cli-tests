@@ -295,7 +295,7 @@ Set `WP_CLI_TEST_PARALLEL` to a number of workers to spread the scenarios over t
 WP_CLI_TEST_PARALLEL=4 composer behat
 ```
 
-Every worker but the first gets its own temporary directory, and with it its own home directory, caches and run directories, as well as its own test database, named after the test database with a numeric suffix (`wp_cli_test_1`, `wp_cli_test_2`, ...). Run `composer prepare-tests` once to allow the test user to create these databases. Without that permission, the scenarios are run one after the other, as they are on Windows, when collecting code coverage, or when selecting scenarios by path or name.
+Every worker but the first gets its own temporary directory, and with it its own home directory, caches and run directories, as well as its own test database, named after the test database with a numeric suffix (`wp_cli_test_1`, `wp_cli_test_2`, ...). Run `composer prepare-tests` once to allow the test user to create these databases. Without that permission, the scenarios are run one after the other, as they are when collecting code coverage or when selecting scenarios by path or name.
 
 Scenarios that rely on resources shared across the system, such as a fixed port or a fixed path in the system's temporary directory, are all run by the first worker, one after the other. `composer behat-rerun` re-runs exactly the scenarios that failed in the last parallel run.
 
@@ -322,6 +322,8 @@ WP_CLI_TEST_DOCKER=1 WP_CLI_TEST_DOCKER_PHP=7.4 WP_CLI_TEST_PARALLEL=4 composer 
 ```
 
 The project's Composer dependencies are then installed for that PHP version in a separate directory, the way CI installs them without a lock file, and refreshed once a day. Dependencies that are linked to local checkouts, as in `wp-cli/wp-cli-dev`, come from their published versions in that case, which is reported.
+
+Worker images are pulled from `ghcr.io/wp-cli/wp-cli-tests-php` (tagged with the PHP version and a hash of `utils/docker/`) when available, and built locally otherwise. Set `WP_CLI_TEST_DOCKER_IMAGE_PREFIX` to use a different image repository, or to an empty string to always build locally.
 
 ### Linting the feature files
 
@@ -356,6 +358,10 @@ export WP_CLI_TEST_QUIET=1
 ```
 
 ### Controlling the test environment
+
+#### Caching for PHPStan and PHPCS
+
+`composer phpstan` and `composer phpcs` store extracted feature-file blocks and tool caches in package-scoped locations under the system temp directory so repeated runs reuse prior results. Passing `--no-cache` or `--cache[=<file>]` to `composer phpcs` overrides its default cache file. Set `WP_CLI_TEST_NO_CACHE=1` to disable persistent runner caching for both `composer phpcs` and `composer phpstan`.
 
 #### WordPress Version
 
