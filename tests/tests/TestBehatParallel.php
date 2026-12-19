@@ -547,18 +547,26 @@ PHP;
 
 		$this->assertSame( 1, preg_match( "/php -r '([^']+)'/", $workflow, $matches ), 'Workflow should compute the hash via php -r.' );
 
+		$command = version_compare( PHP_VERSION, '7.4', '>=' )
+			? [ PHP_BINARY, '-r', $matches[1] ]
+			: escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( $matches[1] ) . ' 2>&1';
 		$process = proc_open(
-			escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( $matches[1] ) . ' 2>&1',
-			[ 1 => [ 'pipe', 'w' ] ],
+			$command,
+			[
+				1 => [ 'pipe', 'w' ],
+				2 => [ 'pipe', 'w' ],
+			],
 			$pipes,
 			$repo_root
 		);
 		$this->assertIsResource( $process );
 
 		$output = (string) stream_get_contents( $pipes[1] );
+		$stderr = (string) stream_get_contents( $pipes[2] );
 		fclose( $pipes[1] );
+		fclose( $pipes[2] );
 
-		$this->assertSame( 0, proc_close( $process ), $output );
+		$this->assertSame( 0, proc_close( $process ), $output . $stderr );
 		$this->assertSame( wp_cli_tests_docker_context_hash(), trim( $output ) );
 	}
 
