@@ -479,6 +479,7 @@ PHP;
 	}
 
 	public function test_docker_context_hash_is_deterministic_and_sensitive_to_changes(): void {
+		$this->set_up_temp_project();
 		require_once dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
 
 		$dir = $this->temp_dir . '/docker-context';
@@ -562,6 +563,11 @@ PHP;
 	}
 
 	public function test_docker_php_image_uses_local_then_pull_then_build_fallback(): void {
+		if ( DIRECTORY_SEPARATOR === '\\' ) {
+			$this->markTestSkipped( 'Docker image helper tests use POSIX shell stubs.' );
+		}
+
+		$this->set_up_temp_project();
 		require_once dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
 
 		$context_dir = $this->temp_dir . '/docker-context';
