@@ -78,7 +78,9 @@ export WP_CLI_TEST_DOCKER="${DOCKER}"
 # If DB type is already set to SQLite, there's nothing to do.
 # Neither is there when the containers bring their own database server of a given image.
 if [ "${WP_CLI_TEST_DBTYPE-}" = "sqlite" ]; then
-	echo "WP_CLI_TEST_DBTYPE is set to 'sqlite', skipping database check."
+	if [ -z "${WP_CLI_TEST_DOCKER_FALLBACK-}" ]; then
+		echo "WP_CLI_TEST_DBTYPE is set to 'sqlite', skipping database check."
+	fi
 elif [ -n "${DOCKER}" ] && [ -n "${WP_CLI_TEST_DOCKER_DB-}" ]; then
 	echo "The database servers run in Docker containers of ${WP_CLI_TEST_DOCKER_DB}, skipping database check."
 else
@@ -323,7 +325,13 @@ if [ -f "behat.yml" ] && [ ! -f "behat.php" ] && [ ! -f "behat.dist.php" ] && [ 
 fi
 
 # Generate the tags to apply environment-specific filters.
-BEHAT_TAGS=$(php "$WP_CLI_TESTS_ROOT"/utils/behat-tags.php)
+# On a Docker-to-host fallback restart, keep host tag filtering active but avoid
+# repeating the filtered-scenario report and GitHub job summary append.
+if [ -n "${WP_CLI_TEST_DOCKER_FALLBACK-}" ]; then
+	BEHAT_TAGS=$(GITHUB_STEP_SUMMARY="" php "$WP_CLI_TESTS_ROOT"/utils/behat-tags.php 2>/dev/null)
+else
+	BEHAT_TAGS=$(php "$WP_CLI_TESTS_ROOT"/utils/behat-tags.php)
+fi
 
 # Report steps that no definition matches before any scenario is set up, each
 # with the closest existing steps. Behat would only report them once a scenario
@@ -336,7 +344,7 @@ for arg in "$@"; do
 done
 # Only a finding stops the run: if the check itself fails, for example because the PHP on the host
 # cannot load the project's dependencies, Behat runs as it would without it.
-if [ -n "${CHECK_STEPS}" ]; then
+if [ -n "${CHECK_STEPS}" ] && [ -z "${WP_CLI_TEST_DOCKER_FALLBACK-}" ]; then
 	CHECK_STEPS_STATUS=0
 	php "$WP_CLI_TESTS_ROOT"/utils/check-feature-steps.php "$BEHAT_TAGS" "$@" || CHECK_STEPS_STATUS=$?
 	if [ "${CHECK_STEPS_STATUS}" -eq 1 ]; then
@@ -345,6 +353,8 @@ if [ -n "${CHECK_STEPS}" ]; then
 		echo "Warning: could not check the feature files for undefined steps (exit status ${CHECK_STEPS_STATUS}), running Behat without the check." >&2
 	fi
 fi
+
+unset WP_CLI_TEST_DOCKER_FALLBACK
 
 BEHAT_EXTRA_ARGS=()
 if [[ "${WP_CLI_TEST_COVERAGE}" == "true" ]] && vendor/bin/behat --help 2>/dev/null | grep -q 'xdebug'; then

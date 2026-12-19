@@ -170,11 +170,29 @@ function wp_cli_tests_without_docker( $reason ) {
  *
  * @param array<string>      $user_args
  * @param array<string>|null $rerun_paths Scenarios of a rerun, which are put back for it.
+ * @param array<string>|null $shard_paths Pre-selected scenarios of a shard, preserved across fallback.
  */
-function wp_cli_tests_restart_without_docker( array $user_args, $rerun_paths ) {
+function wp_cli_tests_restart_without_docker( array $user_args, $rerun_paths, $shard_paths = null ) {
 	if ( null !== $rerun_paths ) {
 		file_put_contents( wp_cli_tests_failures_file(), implode( "\n", $rerun_paths ) . "\n" );
 		$user_args[] = '--rerun';
+	}
+
+	$shard_file = null;
+	if ( null !== $shard_paths ) {
+		$tmp = tempnam( sys_get_temp_dir(), 'wp-cli-test-shard-' );
+		if ( false !== $tmp ) {
+			$shard_file = $tmp;
+			file_put_contents( $shard_file, $shard_paths ? implode( "\n", $shard_paths ) . "\n" : '' );
+			register_shutdown_function(
+				static function () use ( $shard_file ) {
+					if ( file_exists( $shard_file ) ) {
+						unlink( $shard_file );
+					}
+				}
+			);
+			putenv( "WP_CLI_TEST_SHARD_SCENARIOS={$shard_file}" );
+		}
 	}
 
 	$wp_version = getenv( 'WP_CLI_TEST_REQUESTED_WP_VERSION' );
@@ -182,8 +200,90 @@ function wp_cli_tests_restart_without_docker( array $user_args, $rerun_paths ) {
 		putenv( '' === $wp_version ? 'WP_VERSION' : "WP_VERSION={$wp_version}" );
 	}
 	putenv( 'WP_CLI_TEST_DOCKER=0' );
+	putenv( 'WP_CLI_TEST_DOCKER_FALLBACK=1' );
 	passthru( escapeshellarg( dirname( __DIR__ ) . '/bin/run-behat-tests' ) . ' ' . implode( ' ', array_map( 'escapeshellarg', $user_args ) ), $exit_code );
+	if ( null !== $shard_file && file_exists( $shard_file ) ) {
+		unlink( $shard_file );
+	}
 	exit( $exit_code );
+}
+
+/**
+ * Extract failed scenario paths from Behat output.
+ *
+ * Behat numbers the failed scenarios and examples, followed by their path and line.
+ * Older versions list them below a "Failed scenarios" heading instead.
+ *
+ * @param string $output
+ * @return array<string>
+ */
+function wp_cli_tests_extract_failed_scenarios( $output ) {
+	$clean = (string) preg_replace( '/\x1b\[[0-9;]*m/', '', $output );
+
+	if ( preg_match_all( '/^\d+ [^#\n]*#\s*(\S+:\d+)\s*$/m', $clean, $matches ) ) {
+		return array_values( array_unique( $matches[1] ) );
+	}
+
+	if ( preg_match( '/--- Failed scenarios:\s*\n((?:[ \t]+\S+:\d+.*\n?)+)/', $clean, $matches ) ) {
+		$lines = preg_split( '/\n/', trim( $matches[1] ) );
+		if ( is_array( $lines ) ) {
+			$paths = [];
+			foreach ( $lines as $line ) {
+				if ( preg_match( '/^\s*(\S+:\d+)/', $line, $line_match ) ) {
+					$paths[] = $line_match[1];
+				}
+			}
+			return array_values( array_unique( $paths ) );
+		}
+	}
+
+	return [];
+}
+
+/**
+ * Extract all --tags expressions from runner-generated and user-supplied Behat arguments.
+ *
+ * @param array<string> $behat_args            Runner-generated Behat arguments.
+ * @param array<string> $user_args             User-supplied Behat arguments.
+ * @param bool          $strip_docker_php_tags Whether to strip host PHP version/extension exclusions
+ *                                             from runner-generated tags for Docker runs.
+ * @return array<string> Non-empty tag expressions (every expression must match).
+ */
+function wp_cli_tests_extract_tag_filters( array $behat_args, array $user_args, $strip_docker_php_tags = false ) {
+	$extract = static function ( array $args ) {
+		$expressions = [];
+		$count       = count( $args );
+		for ( $i = 0; $i < $count; $i++ ) {
+			$arg = $args[ $i ];
+			if ( 0 === strpos( $arg, '--tags=' ) ) {
+				$value = substr( $arg, strlen( '--tags=' ) );
+				if ( '' !== $value ) {
+					$expressions[] = $value;
+				}
+			} elseif ( '--tags' === $arg && isset( $args[ $i + 1 ] ) ) {
+				++$i;
+				if ( '' !== $args[ $i ] ) {
+					$expressions[] = $args[ $i ];
+				}
+			}
+		}
+		return $expressions;
+	};
+
+	$runner_tags = $extract( $behat_args );
+	if ( $strip_docker_php_tags ) {
+		$stripped = [];
+		foreach ( $runner_tags as $expr ) {
+			$expr = (string) preg_replace( '/(^|&&)~@(require-extension-[A-Za-z0-9_]+|(require|less-than)-php-[0-9.]+)/', '', $expr );
+			$expr = trim( $expr, '&' );
+			if ( '' !== $expr ) {
+				$stripped[] = $expr;
+			}
+		}
+		$runner_tags = $stripped;
+	}
+
+	return array_merge( $runner_tags, $extract( $user_args ) );
 }
 
 /**
@@ -239,15 +339,35 @@ function wp_cli_tests_steps_text( array $steps ) {
 }
 
 /**
+ * Compute the expected cost of a single scenario run from its rendered step text.
+ *
+ * Every step costs about the same, except for setting up WordPress, Composer projects and Phars.
+ *
+ * @param string $text
+ * @return int
+ */
+function wp_cli_tests_step_text_cost( $text ) {
+	return substr_count( $text, "\n" )
+		+ 10 * (int) preg_match_all( '/^a WP .*install/m', $text )
+		+ 40 * (int) preg_match_all( '/^a WP .*install.* with Composer|^a dependency on current wp-cli|^a (new|downloaded) Phar|composer (require|install|update)/m', $text );
+}
+
+/**
  * Collect the scenarios to run, with their expected cost and whether they need the first worker.
  *
- * @param string $features_folder
- * @param string $tags            Behat tag expression, without the --tags= prefix.
+ * @param string               $features_folder
+ * @param string|array<string> $tags            One or more Behat tag expressions, without the --tags= prefix.
  * @return array<array{path: string, cost: int, shared: bool}>
  */
 function wp_cli_tests_collect_scenarios( $features_folder, $tags ) {
-	$parser    = wp_cli_tests_gherkin_parser();
-	$filter    = '' !== $tags ? new TagFilter( $tags ) : null;
+	$parser      = wp_cli_tests_gherkin_parser();
+	$expressions = is_array( $tags ) ? $tags : ( '' !== $tags ? [ $tags ] : [] );
+	$filters     = [];
+	foreach ( $expressions as $expr ) {
+		if ( '' !== $expr ) {
+			$filters[] = new TagFilter( $expr );
+		}
+	}
 	$scenarios = [];
 
 	// With code coverage, building a Phar of the bundle itself rewrites its Composer autoloader
@@ -256,7 +376,7 @@ function wp_cli_tests_collect_scenarios( $features_folder, $tags ) {
 		&& ! file_exists( 'vendor/wp-cli/wp-cli-bundle/utils/make-phar.php' )
 		&& file_exists( 'utils/make-phar.php' );
 
-	$files = glob( $features_folder . '/*.feature' );
+	$files = glob( rtrim( $features_folder, '/\\' ) . '/*.feature' ) ?: [];
 	sort( $files );
 
 	foreach ( $files as $file ) {
@@ -270,19 +390,16 @@ function wp_cli_tests_collect_scenarios( $features_folder, $tags ) {
 
 		foreach ( $feature->getScenarios() as $scenario ) {
 			/** @var ScenarioInterface $scenario */
-			if ( null !== $filter && ! $filter->isScenarioMatch( $feature, $scenario ) ) {
-				continue;
+			foreach ( $filters as $filter ) {
+				if ( ! $filter->isScenarioMatch( $feature, $scenario ) ) {
+					continue 2;
+				}
 			}
 
 			$text = $background . wp_cli_tests_steps_text( $scenario->getSteps() );
 
-			// Every step costs about the same, except for setting up WordPress, Composer projects and Phars.
 			$runs = $scenario instanceof \Behat\Gherkin\Node\OutlineNode ? max( 1, count( $scenario->getExamples() ) ) : 1;
-			$cost = $runs * (
-				substr_count( $text, "\n" )
-				+ 10 * preg_match_all( '/^a WP .*install/m', $text )
-				+ 40 * preg_match_all( '/^a WP .*install.* with Composer|^a dependency on current wp-cli|^a (new|downloaded) Phar|composer (require|install|update)/m', $text )
-			);
+			$cost = $runs * wp_cli_tests_step_text_cost( $text );
 
 			$scenarios[] = [
 				'path'   => $file . ':' . $scenario->getLine(),
@@ -294,6 +411,54 @@ function wp_cli_tests_collect_scenarios( $features_folder, $tags ) {
 	}
 
 	return $scenarios;
+}
+
+/**
+ * Build a map of scenario and Scenario Outline example paths to their expected costs.
+ *
+ * Failed Scenario Outline examples are recorded by example row line (e.g. `foo.feature:18`)
+ * rather than the outline declaration line, so both lines are indexed.
+ *
+ * @param string $features_folder
+ * @return array<string, int>
+ */
+function wp_cli_tests_collect_cost_map( $features_folder ) {
+	$parser = wp_cli_tests_gherkin_parser();
+	$costs  = [];
+
+	$files = glob( rtrim( $features_folder, '/\\' ) . '/*.feature' ) ?: [];
+	sort( $files );
+
+	foreach ( $files as $file ) {
+		$feature = $parser->parse( (string) file_get_contents( $file ), (string) realpath( $file ) );
+
+		if ( ! $feature instanceof FeatureNode ) {
+			continue;
+		}
+
+		$background = $feature->hasBackground() ? wp_cli_tests_steps_text( $feature->getBackground()->getSteps() ) : '';
+
+		foreach ( $feature->getScenarios() as $scenario ) {
+			/** @var ScenarioInterface $scenario */
+			$text     = $background . wp_cli_tests_steps_text( $scenario->getSteps() );
+			$run_cost = wp_cli_tests_step_text_cost( $text );
+
+			if ( $scenario instanceof \Behat\Gherkin\Node\OutlineNode ) {
+				$examples = $scenario->getExamples();
+
+				$costs[ $file . ':' . $scenario->getLine() ] = max( 1, count( $examples ) ) * $run_cost;
+				foreach ( $examples as $example ) {
+					$example_text = $background . wp_cli_tests_steps_text( $example->getSteps() );
+
+					$costs[ $file . ':' . $example->getLine() ] = wp_cli_tests_step_text_cost( $example_text );
+				}
+			} else {
+				$costs[ $file . ':' . $scenario->getLine() ] = $run_cost;
+			}
+		}
+	}
+
+	return $costs;
 }
 
 /**
@@ -793,10 +958,79 @@ function wp_cli_tests_parallel_main( array $argv ) {
 		$failures = wp_cli_tests_failures_file();
 		$copy     = $failures . '.' . getmypid() . '.scenarios';
 		rename( $failures, $copy );
-		register_shutdown_function( 'unlink', $copy );
+		register_shutdown_function(
+			static function () use ( $copy ) {
+				if ( file_exists( $copy ) ) {
+					unlink( $copy );
+				}
+			}
+		);
 		$command = escapeshellarg( PHP_BINARY ) . ' vendor/bin/behat ' . implode( ' ', array_map( 'escapeshellarg', array_merge( $behat_args, array_values( $user_args ), [ $copy ] ) ) );
-		passthru( $command, $exit_code );
+		$proc    = proc_open(
+			$command,
+			[
+				0 => STDIN,
+				1 => [ 'pipe', 'w' ],
+				2 => [ 'pipe', 'w' ],
+			],
+			$pipes
+		);
+		if ( ! is_resource( $proc ) ) {
+			copy( $copy, $failures );
+			exit( 1 );
+		}
+		stream_set_blocking( $pipes[1], false );
+		stream_set_blocking( $pipes[2], false );
+		$captured = '';
+		$open     = [
+			1 => $pipes[1],
+			2 => $pipes[2],
+		];
+		while ( $open ) {
+			$read   = array_values( $open );
+			$write  = null;
+			$except = null;
+			if ( false === @stream_select( $read, $write, $except, 0, 200000 ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Interrupted syscalls on signals.
+				break;
+			}
+			foreach ( $read as $stream ) {
+				$chunk = fread( $stream, 8192 );
+				if ( false === $chunk || '' === $chunk ) {
+					if ( feof( $stream ) ) {
+						$key = array_search( $stream, $open, true );
+						if ( false !== $key ) {
+							fclose( $stream );
+							unset( $open[ $key ] );
+						}
+					}
+					continue;
+				}
+				$captured .= $chunk;
+				fwrite( $stream === $pipes[1] ? STDOUT : STDERR, $chunk );
+			}
+		}
+		foreach ( $open as $stream ) {
+			fclose( $stream );
+		}
+		$exit_code = proc_close( $proc );
+
+		if ( 0 !== $exit_code ) {
+			$still_failed = wp_cli_tests_extract_failed_scenarios( $captured );
+			if ( $still_failed ) {
+				file_put_contents( $failures, implode( "\n", $still_failed ) . "\n" );
+			} elseif ( file_exists( $copy ) ) {
+				copy( $copy, $failures );
+			}
+		}
 		exit( $exit_code );
+	}
+
+	// Under auto, a rerun without a parallel failures list relies on Behat's host rerun cache,
+	// which a fresh throwaway container would not have.
+	$has_rerun_flag = in_array( '--rerun', $user_args, true ) || in_array( '--rerun-only', $user_args, true );
+	if ( $docker && 'auto' === wp_cli_tests_docker_mode() && $has_rerun_flag && null === $rerun_paths ) {
+		wp_cli_tests_without_docker( 'A rerun without a parallel failures list uses the host rerun cache.' );
+		wp_cli_tests_restart_without_docker( $user_args, null );
 	}
 
 	// Paths, name filters and reruns select their own scenarios, so run them as they are.
@@ -821,6 +1055,11 @@ function wp_cli_tests_parallel_main( array $argv ) {
 		wp_cli_tests_run_behat_and_exit( $all_args );
 	}
 
+	$preselected_shard_file = getenv( 'WP_CLI_TEST_SHARD_SCENARIOS' );
+	if ( false !== $preselected_shard_file ) {
+		putenv( 'WP_CLI_TEST_SHARD_SCENARIOS' );
+	}
+
 	// Collect scenarios and check the Docker cost threshold before building images or starting
 	// containers, so small suites skip Docker without paying container setup overhead.
 	$scenarios     = [];
@@ -828,29 +1067,14 @@ function wp_cli_tests_parallel_main( array $argv ) {
 	if ( ! ( $docker && $selects_scenarios && null === $rerun_paths ) ) {
 		require_once getcwd() . '/vendor/autoload.php';
 
-		$tags = '';
-		foreach ( $behat_args as $arg ) {
-			if ( 0 === strpos( $arg, '--tags=' ) ) {
-				$tags = substr( $arg, strlen( '--tags=' ) );
-			}
-		}
-
-		// Containers check for PHP extensions and versions themselves, as theirs can differ from the host's.
-		if ( $docker ) {
-			$tags = (string) preg_replace( '/(^|&&)~@(require-extension-[A-Za-z0-9_]+|(require|less-than)-php-[0-9.]+)/', '', $tags );
-			$tags = trim( $tags, '&' );
-		}
-
+		$tag_filters     = wp_cli_tests_extract_tag_filters( $behat_args, $user_args, $docker );
 		$features_folder = getenv( 'BEHAT_FEATURES_FOLDER' ) ?: 'features';
 
 		if ( null !== $rerun_paths ) {
-			$cost_by_path = [];
-			if ( $docker && 'auto' === wp_cli_tests_docker_mode() ) {
-				foreach ( wp_cli_tests_collect_scenarios( $features_folder, $tags ) as $collected ) {
-					$cost_by_path[ $collected['path'] ] = $collected['cost'];
-				}
-			}
-			$scenarios = array_map(
+			$cost_by_path = $docker && 'auto' === wp_cli_tests_docker_mode()
+				? wp_cli_tests_collect_cost_map( $features_folder )
+				: [];
+			$scenarios    = array_map(
 				static function ( $path ) use ( $cost_by_path ) {
 					return [
 						'path'   => $path,
@@ -860,14 +1084,35 @@ function wp_cli_tests_parallel_main( array $argv ) {
 				},
 				$rerun_paths
 			);
-			$workers   = 1;
+			$workers      = 1;
 		} else {
-			$scenarios = wp_cli_tests_collect_scenarios( $features_folder, $tags );
+			$scenarios = wp_cli_tests_collect_scenarios( $features_folder, $tag_filters );
 		}
 
 		if ( null !== $shard ) {
 			$all_scenarios = count( $scenarios );
-			$scenarios     = wp_cli_tests_pick_shard( $scenarios, $shard[0], $shard[1] );
+			if ( ! $docker && is_string( $preselected_shard_file ) && '' !== $preselected_shard_file && is_file( $preselected_shard_file ) ) {
+				$allowed   = array_flip(
+					array_values(
+						array_filter(
+							explode( "\n", (string) file_get_contents( $preselected_shard_file ) ),
+							static function ( $line ) {
+								return '' !== $line;
+							}
+						)
+					)
+				);
+				$scenarios = array_values(
+					array_filter(
+						$scenarios,
+						static function ( $scenario ) use ( $allowed ) {
+							return isset( $allowed[ $scenario['path'] ] );
+						}
+					)
+				);
+			} else {
+				$scenarios = wp_cli_tests_pick_shard( $scenarios, $shard[0], $shard[1] );
+			}
 		}
 
 		if ( $docker && 'auto' === wp_cli_tests_docker_mode() ) {
@@ -880,7 +1125,11 @@ function wp_cli_tests_parallel_main( array $argv ) {
 						$min_cost
 					)
 				);
-				wp_cli_tests_restart_without_docker( $user_args, $rerun_paths );
+				wp_cli_tests_restart_without_docker(
+					$user_args,
+					$rerun_paths,
+					null !== $shard ? array_column( $scenarios, 'path' ) : null
+				);
 			}
 		}
 	}
@@ -900,12 +1149,13 @@ function wp_cli_tests_parallel_main( array $argv ) {
 			}
 		}
 
+		$shard_paths = null !== $shard ? array_column( $scenarios, 'path' ) : null;
 		if ( null === $php_image ) {
 			wp_cli_tests_without_docker( 'The containers could not be prepared.' );
-			wp_cli_tests_restart_without_docker( $user_args, $rerun_paths );
+			wp_cli_tests_restart_without_docker( $user_args, $rerun_paths, $shard_paths );
 		} elseif ( null === $db_image && 'sqlite' !== getenv( 'WP_CLI_TEST_DBTYPE' ) ) {
 			wp_cli_tests_without_docker( 'The type and version of the database server could not be identified, set WP_CLI_TEST_DOCKER_DB to its Docker image.' );
-			wp_cli_tests_restart_without_docker( $user_args, $rerun_paths );
+			wp_cli_tests_restart_without_docker( $user_args, $rerun_paths, $shard_paths );
 		}
 	}
 
@@ -961,7 +1211,18 @@ function wp_cli_tests_parallel_main( array $argv ) {
 		printf( "Running shard %d of %d, with %d of %d scenarios.\n", $shard[0], $shard[1], count( $scenarios ), $all_scenarios );
 	}
 
+	// Containers do not share ports or temporary directories, so any of them can run any scenario.
+	if ( $docker ) {
+		foreach ( $scenarios as $key => $scenario ) {
+			$scenarios[ $key ]['shared'] = false;
+		}
+	}
+
 	$workers = min( max( 1, $workers ), max( 1, count( $scenarios ) ) );
+	$shards  = count( $scenarios ) > 0
+		? array_values( array_filter( wp_cli_tests_distribute( $scenarios, $workers ) ) )
+		: [];
+	$workers = count( $shards );
 
 	if ( $workers < 2 && ! $docker ) {
 		if ( null === $shard ) {
@@ -979,14 +1240,10 @@ function wp_cli_tests_parallel_main( array $argv ) {
 		exit( 0 );
 	}
 
-	// Containers do not share ports or temporary directories, so any of them can run any scenario.
-	if ( $docker ) {
-		foreach ( $scenarios as $key => $scenario ) {
-			$scenarios[ $key ]['shared'] = false;
-		}
+	if ( 0 === $workers ) {
+		exit( 0 );
 	}
 
-	$shards  = wp_cli_tests_distribute( $scenarios, $workers );
 	$db_name = getenv( 'WP_CLI_TEST_DBNAME' ) ?: 'wp_cli_test';
 
 	if ( ! is_dir( $base_dir ) ) {
@@ -1074,14 +1331,7 @@ function wp_cli_tests_parallel_main( array $argv ) {
 
 			printf( "\n--- Worker %d (%d scenarios, %.1fs, exit code %d)\n\n%s\n", $index, count( $shards[ $index ] ), microtime( true ) - $worker['start'], $code, rtrim( $output ) );
 
-			// Behat numbers the failed scenarios and examples, followed by their path and line.
-			// Older versions list them below a "Failed scenarios" heading instead.
-			$paths = [];
-			if ( preg_match_all( '/^\d+ [^#\n]*#\s*(\S+:\d+)\s*$/m', $output, $matches ) ) {
-				$paths = $matches[1];
-			} elseif ( preg_match( '/--- Failed scenarios:\s*\n((?:[ \t]+\S+:\d+.*\n?)+)/', $output, $matches ) ) {
-				$paths = preg_replace( '/^\s*(\S+:\d+).*$/', '$1', preg_split( '/\n/', trim( $matches[1] ) ) );
-			}
+			$paths = wp_cli_tests_extract_failed_scenarios( $output );
 
 			if ( $paths ) {
 				$failed = array_merge( $failed, $paths );
