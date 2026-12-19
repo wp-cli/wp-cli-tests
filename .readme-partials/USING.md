@@ -323,6 +323,8 @@ WP_CLI_TEST_DOCKER=1 WP_CLI_TEST_DOCKER_PHP=7.4 WP_CLI_TEST_PARALLEL=4 composer 
 
 The project's Composer dependencies are then installed for that PHP version in a separate directory, the way CI installs them without a lock file, and refreshed once a day. Dependencies that are linked to local checkouts, as in `wp-cli/wp-cli-dev`, come from their published versions in that case, which is reported.
 
+Worker images are pulled from `ghcr.io/wp-cli/wp-cli-tests-php` (tagged with the PHP version and a hash of `utils/docker/`) when available, and built locally otherwise. Set `WP_CLI_TEST_DOCKER_IMAGE_PREFIX` to use a different image repository, or to an empty string to always build locally.
+
 ### Linting the feature files
 
 `composer lint-gherkin` checks `features/` with

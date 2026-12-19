@@ -129,6 +129,399 @@ class TestBehatParallel extends TestCase {
 		$this->assertStringNotContainsString( 'Running shard', $result['output'] );
 	}
 
+	public function test_docker_context_hash_is_deterministic_and_sensitive_to_changes(): void {
+		require_once dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
+
+		$dir = $this->temp_dir . '/docker-context';
+		mkdir( $dir . '/sub', 0777, true );
+		file_put_contents( $dir . '/Dockerfile', "FROM php:8.4-cli\n" );
+		file_put_contents( $dir . '/mariadb', "#!/bin/sh\nexec /usr/bin/mariadb \"$@\"\n" );
+		file_put_contents( $dir . '/sub/helper.sh', "#!/bin/sh\n" );
+
+		$initial = wp_cli_tests_docker_context_hash( $dir );
+
+		$this->assertMatchesRegularExpression( '/^[0-9a-f]{12}$/', $initial );
+		$this->assertSame( $initial, wp_cli_tests_docker_context_hash( $dir . '/' ) );
+
+		// Changing a file's contents changes the hash, and restoring it restores the hash.
+		file_put_contents( $dir . '/Dockerfile', "FROM php:8.5-cli\n" );
+		$modified = wp_cli_tests_docker_context_hash( $dir );
+		$this->assertNotSame( $initial, $modified );
+
+		file_put_contents( $dir . '/Dockerfile', "FROM php:8.4-cli\n" );
+		$this->assertSame( $initial, wp_cli_tests_docker_context_hash( $dir ) );
+
+		// Renaming or adding a file changes the hash even when file contents are unchanged.
+		rename( $dir . '/sub/helper.sh', $dir . '/sub/helper2.sh' );
+		$this->assertNotSame( $initial, wp_cli_tests_docker_context_hash( $dir ) );
+
+		// Default argument hashes the repository's utils/docker directory.
+		$repo_docker_dir = dirname( __DIR__, 2 ) . '/utils/docker';
+		$this->assertSame(
+			wp_cli_tests_docker_context_hash( $repo_docker_dir ),
+			wp_cli_tests_docker_context_hash()
+		);
+	}
+
+	public function test_docker_php_image_tags_respect_prefix_env(): void {
+		require_once dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
+
+		$original = getenv( 'WP_CLI_TEST_DOCKER_IMAGE_PREFIX' );
+		$hash     = wp_cli_tests_docker_context_hash();
+
+		try {
+			putenv( 'WP_CLI_TEST_DOCKER_IMAGE_PREFIX' );
+			$default = wp_cli_tests_docker_php_image_tags( '8.4' );
+			$this->assertSame( "wp-cli-tests-php:8.4-{$hash}", $default['local'] );
+			$this->assertSame( "ghcr.io/wp-cli/wp-cli-tests-php:8.4-{$hash}", $default['remote'] );
+
+			putenv( 'WP_CLI_TEST_DOCKER_IMAGE_PREFIX=ghcr.io/example/wp-cli-tests-php/' );
+			$custom = wp_cli_tests_docker_php_image_tags( '8.4' );
+			$this->assertSame( "wp-cli-tests-php:8.4-{$hash}", $custom['local'] );
+			$this->assertSame( "ghcr.io/example/wp-cli-tests-php:8.4-{$hash}", $custom['remote'] );
+
+			putenv( 'WP_CLI_TEST_DOCKER_IMAGE_PREFIX=' );
+			$disabled = wp_cli_tests_docker_php_image_tags( '8.4' );
+			$this->assertSame( "wp-cli-tests-php:8.4-{$hash}", $disabled['local'] );
+			$this->assertNull( $disabled['remote'] );
+		} finally {
+			putenv( false === $original ? 'WP_CLI_TEST_DOCKER_IMAGE_PREFIX' : "WP_CLI_TEST_DOCKER_IMAGE_PREFIX={$original}" );
+		}
+	}
+
+	public function test_workflow_docker_context_hash_matches_php_helper(): void {
+		require_once dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
+
+		$repo_root = dirname( __DIR__, 2 );
+		$workflow  = (string) file_get_contents( $repo_root . '/.github/workflows/docker-images.yml' );
+
+		$this->assertSame( 1, preg_match( "/php -r '([^']+)'/", $workflow, $matches ), 'Workflow should compute the hash via php -r.' );
+
+		$process = proc_open(
+			escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( $matches[1] ) . ' 2>&1',
+			[ 1 => [ 'pipe', 'w' ] ],
+			$pipes,
+			$repo_root
+		);
+		$this->assertIsResource( $process );
+
+		$output = (string) stream_get_contents( $pipes[1] );
+		fclose( $pipes[1] );
+
+		$this->assertSame( 0, proc_close( $process ), $output );
+		$this->assertSame( wp_cli_tests_docker_context_hash(), trim( $output ) );
+	}
+
+	public function test_docker_php_image_uses_local_then_pull_then_build_fallback(): void {
+		require_once dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
+
+		$context_dir = $this->temp_dir . '/docker-context';
+		mkdir( $context_dir, 0777, true );
+		file_put_contents( $context_dir . '/Dockerfile', "FROM php:8.4-cli\n" );
+
+		$hash       = wp_cli_tests_docker_context_hash( $context_dir );
+		$local_tag  = "wp-cli-tests-php:8.4-{$hash}";
+		$remote_tag = "ghcr.io/wp-cli/wp-cli-tests-php:8.4-{$hash}";
+
+		$fake_bin = $this->temp_dir . '/fake-bin';
+		mkdir( $fake_bin, 0777, true );
+		$log_file = $this->temp_dir . '/docker.log';
+
+		$stub = <<<'SH'
+#!/bin/sh
+echo "$*" >> "$FAKE_DOCKER_LOG"
+case "$1" in
+	version)
+		if [ -n "${FAKE_SERVER_ARCH:-}" ]; then
+			echo "$FAKE_SERVER_ARCH"
+			exit 0
+		fi
+		exit 1
+		;;
+	image)
+		target=""
+		for arg in "$@"; do
+			target="$arg"
+		done
+		case "$target" in
+			wp-cli-tests-php:*)
+				if [ "${FAKE_LOCAL_INSPECT_OK:-0}" = "1" ]; then
+					[ -n "${FAKE_LOCAL_ARCH:-}" ] && echo "$FAKE_LOCAL_ARCH"
+					exit 0
+				fi
+				;;
+			*)
+				if [ "${FAKE_REMOTE_INSPECT_OK:-0}" = "1" ] || [ -f "${FAKE_PULLED_MARKER:-/nonexistent}" ]; then
+					[ -n "${FAKE_REMOTE_ARCH:-}" ] && echo "$FAKE_REMOTE_ARCH"
+					exit 0
+				fi
+				;;
+		esac
+		exit 1
+		;;
+	pull)
+		if [ "${FAKE_PULL_OK:-0}" = "1" ]; then
+			[ -n "${FAKE_PULLED_MARKER:-}" ] && : > "$FAKE_PULLED_MARKER"
+			exit 0
+		fi
+		exit 1
+		;;
+	build)
+		[ "${FAKE_BUILD_OK:-0}" = "1" ] && exit 0
+		echo "build failed" >&2
+		exit 1
+		;;
+esac
+exit 1
+SH;
+		file_put_contents( $fake_bin . '/docker', $stub . "\n" );
+		chmod( $fake_bin . '/docker', 0755 );
+
+		$pulled_marker = $this->temp_dir . '/pulled.marker';
+
+		// 1. Existing local image matching host architecture is returned immediately.
+		$res = $this->run_docker_image_helper(
+			$context_dir,
+			$fake_bin,
+			$log_file,
+			[
+				'FAKE_SERVER_ARCH'      => 'amd64',
+				'FAKE_LOCAL_INSPECT_OK' => '1',
+				'FAKE_LOCAL_ARCH'       => 'amd64',
+				'FAKE_PULL_OK'          => '0',
+				'FAKE_BUILD_OK'         => '0',
+			]
+		);
+		$this->assertSame( $local_tag, $res['image'] );
+		$this->assertSame(
+			[
+				'version --format {{.Server.Arch}}',
+				"image inspect --format {{.Architecture}} {$local_tag}",
+			],
+			$res['calls']
+		);
+
+		// 2. Cached prebuilt remote image is reused when local image is absent.
+		$res = $this->run_docker_image_helper(
+			$context_dir,
+			$fake_bin,
+			$log_file,
+			[
+				'FAKE_SERVER_ARCH'       => 'amd64',
+				'FAKE_LOCAL_INSPECT_OK'  => '0',
+				'FAKE_REMOTE_INSPECT_OK' => '1',
+				'FAKE_REMOTE_ARCH'       => 'amd64',
+				'FAKE_PULL_OK'           => '0',
+				'FAKE_BUILD_OK'          => '0',
+			]
+		);
+		$this->assertSame( $remote_tag, $res['image'] );
+		$this->assertSame(
+			[
+				'version --format {{.Server.Arch}}',
+				"image inspect --format {{.Architecture}} {$local_tag}",
+				"image inspect --format {{.Architecture}} {$remote_tag}",
+			],
+			$res['calls']
+		);
+
+		// 3. Missing local/remote image pulls prebuilt remote image for host platform without building.
+		if ( file_exists( $pulled_marker ) ) {
+			unlink( $pulled_marker );
+		}
+		$res = $this->run_docker_image_helper(
+			$context_dir,
+			$fake_bin,
+			$log_file,
+			[
+				'FAKE_SERVER_ARCH'       => 'amd64',
+				'FAKE_LOCAL_INSPECT_OK'  => '0',
+				'FAKE_REMOTE_INSPECT_OK' => '0',
+				'FAKE_REMOTE_ARCH'       => 'amd64',
+				'FAKE_PULL_OK'           => '1',
+				'FAKE_PULLED_MARKER'     => $pulled_marker,
+				'FAKE_BUILD_OK'          => '0',
+			]
+		);
+		$this->assertSame( $remote_tag, $res['image'] );
+		$this->assertSame(
+			[
+				'version --format {{.Server.Arch}}',
+				"image inspect --format {{.Architecture}} {$local_tag}",
+				"image inspect --format {{.Architecture}} {$remote_tag}",
+				"pull -q --platform linux/amd64 {$remote_tag}",
+				"image inspect --format {{.Architecture}} {$remote_tag}",
+			],
+			$res['calls']
+		);
+
+		// 4. Architecture mismatch on pulled remote image falls back to native local build.
+		if ( file_exists( $pulled_marker ) ) {
+			unlink( $pulled_marker );
+		}
+		$res = $this->run_docker_image_helper(
+			$context_dir,
+			$fake_bin,
+			$log_file,
+			[
+				'FAKE_SERVER_ARCH'       => 'arm64',
+				'FAKE_LOCAL_INSPECT_OK'  => '0',
+				'FAKE_REMOTE_INSPECT_OK' => '0',
+				'FAKE_REMOTE_ARCH'       => 'amd64',
+				'FAKE_PULL_OK'           => '1',
+				'FAKE_PULLED_MARKER'     => $pulled_marker,
+				'FAKE_BUILD_OK'          => '1',
+			]
+		);
+		$this->assertSame( $local_tag, $res['image'] );
+		$this->assertSame(
+			[
+				'version --format {{.Server.Arch}}',
+				"image inspect --format {{.Architecture}} {$local_tag}",
+				"image inspect --format {{.Architecture}} {$remote_tag}",
+				"pull -q --platform linux/arm64 {$remote_tag}",
+				"image inspect --format {{.Architecture}} {$remote_tag}",
+				"build -q -t {$local_tag} --build-arg PHP_VERSION=8.4 {$context_dir}",
+			],
+			$res['calls']
+		);
+
+		// 5. Failed remote pull falls back seamlessly to local docker build.
+		$res = $this->run_docker_image_helper(
+			$context_dir,
+			$fake_bin,
+			$log_file,
+			[
+				'FAKE_SERVER_ARCH'       => 'amd64',
+				'FAKE_LOCAL_INSPECT_OK'  => '0',
+				'FAKE_REMOTE_INSPECT_OK' => '0',
+				'FAKE_PULL_OK'           => '0',
+				'FAKE_BUILD_OK'          => '1',
+			]
+		);
+		$this->assertSame( $local_tag, $res['image'] );
+		$this->assertSame(
+			[
+				'version --format {{.Server.Arch}}',
+				"image inspect --format {{.Architecture}} {$local_tag}",
+				"image inspect --format {{.Architecture}} {$remote_tag}",
+				"pull -q --platform linux/amd64 {$remote_tag}",
+				"build -q -t {$local_tag} --build-arg PHP_VERSION=8.4 {$context_dir}",
+			],
+			$res['calls']
+		);
+
+		// 6. Empty prefix skips remote inspect and pull completely.
+		$res = $this->run_docker_image_helper(
+			$context_dir,
+			$fake_bin,
+			$log_file,
+			[
+				'WP_CLI_TEST_DOCKER_IMAGE_PREFIX' => '',
+				'FAKE_SERVER_ARCH'                => 'amd64',
+				'FAKE_LOCAL_INSPECT_OK'           => '0',
+				'FAKE_PULL_OK'                    => '1',
+				'FAKE_BUILD_OK'                   => '1',
+			]
+		);
+		$this->assertSame( $local_tag, $res['image'] );
+		$this->assertSame(
+			[
+				'version --format {{.Server.Arch}}',
+				"image inspect --format {{.Architecture}} {$local_tag}",
+				"build -q -t {$local_tag} --build-arg PHP_VERSION=8.4 {$context_dir}",
+			],
+			$res['calls']
+		);
+
+		// 7. Failed pull and failed build returns null and emits diagnostic warning.
+		$res = $this->run_docker_image_helper(
+			$context_dir,
+			$fake_bin,
+			$log_file,
+			[
+				'FAKE_SERVER_ARCH'       => 'amd64',
+				'FAKE_LOCAL_INSPECT_OK'  => '0',
+				'FAKE_REMOTE_INSPECT_OK' => '0',
+				'FAKE_PULL_OK'           => '0',
+				'FAKE_BUILD_OK'          => '0',
+			]
+		);
+		$this->assertStringContainsString( 'Warning: Could not build the Docker image for PHP 8.4:', $res['image'] );
+		$this->assertStringContainsString( 'build failed', $res['image'] );
+		$this->assertSame(
+			[
+				'version --format {{.Server.Arch}}',
+				"image inspect --format {{.Architecture}} {$local_tag}",
+				"image inspect --format {{.Architecture}} {$remote_tag}",
+				"pull -q --platform linux/amd64 {$remote_tag}",
+				"build -q -t {$local_tag} --build-arg PHP_VERSION=8.4 {$context_dir}",
+			],
+			$res['calls']
+		);
+	}
+
+	/**
+	 * Run wp_cli_tests_docker_php_image() with a stub docker binary on PATH.
+	 *
+	 * @param string                $context_dir Docker build context directory.
+	 * @param string                $fake_bin    Directory holding the stub docker binary.
+	 * @param string                $log_file    File where the stub logs docker invocations.
+	 * @param array<string, string> $extra_env   Extra environment variables.
+	 * @return array{image: string, calls: string[]}
+	 */
+	private function run_docker_image_helper( string $context_dir, string $fake_bin, string $log_file, array $extra_env ): array {
+		if ( file_exists( $log_file ) ) {
+			unlink( $log_file );
+		}
+
+		$script = dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
+		$code   = 'require $argv[1]; echo (string) wp_cli_tests_docker_php_image( "8.4", $argv[2] );';
+
+		$env = array_merge(
+			getenv(),
+			[
+				'PATH'            => $fake_bin . PATH_SEPARATOR . (string) getenv( 'PATH' ),
+				'FAKE_DOCKER_LOG' => $log_file,
+			],
+			$extra_env
+		);
+		if ( ! array_key_exists( 'WP_CLI_TEST_DOCKER_IMAGE_PREFIX', $extra_env ) ) {
+			unset( $env['WP_CLI_TEST_DOCKER_IMAGE_PREFIX'] );
+		}
+
+		$env_prefix = '';
+		foreach ( $extra_env as $key => $value ) {
+			if ( '' === $value ) {
+				// PHP's proc_open() omits empty values from $env_vars, so pass them via the shell.
+				$env_prefix .= $key . "='' ";
+				unset( $env[ $key ] );
+			}
+		}
+
+		$process = proc_open(
+			$env_prefix . escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( $code ) . ' -- ' . escapeshellarg( $script ) . ' ' . escapeshellarg( $context_dir ) . ' 2>&1',
+			[ 1 => [ 'pipe', 'w' ] ],
+			$pipes,
+			$this->temp_dir,
+			$env
+		);
+		$this->assertIsResource( $process );
+
+		$output = (string) stream_get_contents( $pipes[1] );
+		fclose( $pipes[1] );
+		$this->assertSame( 0, proc_close( $process ), $output );
+
+		$calls = file_exists( $log_file )
+			? array_values( array_filter( explode( "\n", trim( (string) file_get_contents( $log_file ) ) ) ) )
+			: [];
+
+		return [
+			'image' => trim( $output ),
+			'calls' => $calls,
+		];
+	}
+
 	/**
 	 * Write feature files with a mix of scenarios, including an outline and one using shared resources.
 	 *
