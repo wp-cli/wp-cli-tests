@@ -479,6 +479,14 @@ class TestBehatParallel extends TestCase {
 		$this->assertSame( 2, wp_cli_tests_claim_next_chunk( $valid, 3 ) );
 		$this->assertNull( wp_cli_tests_claim_next_chunk( $valid, 3 ) );
 		$this->assertSame( "0\n1\n2\n", (string) file_get_contents( $valid ) );
+
+		// Removing a live journal mid-run must fail immediately instead of restarting from 0.
+		$removed = $this->temp_dir . '/removed.journal';
+		file_put_contents( $removed, '' );
+		$this->assertSame( 0, wp_cli_tests_claim_next_chunk( $removed, 3 ) );
+		unlink( $removed );
+		$this->assertFalse( wp_cli_tests_claim_next_chunk( $removed, 3 ) );
+		$this->assertFileDoesNotExist( $removed );
 	}
 
 	public function test_parallel_work_stealing_runs_every_scenario_once_and_keeps_shared_on_worker_zero(): void {
@@ -690,7 +698,7 @@ PHP
 			$mock_empty,
 			<<<'PHP'
 <?php
-echo "No scenarios\nNo steps\n0m0.01s\nNo specifications found at path(s) `{$argv[1]}`.\n";
+echo "Aucun scénario\nAucune étape\n0m0.01s\nNo specifications found at path(s) `{$argv[1]}`.\n";
 exit( 1 );
 PHP
 		);
@@ -769,6 +777,65 @@ PHP
 			$this->assertStringContainsString( 'Running 4 scenarios in 4 parallel workers (4 chunks).', $result['output'] );
 			$this->assertStringNotContainsString( 'No specifications found', $result['output'] );
 		}
+	}
+
+	public function test_parallel_filtered_runs_handle_locale_tag_expressions_and_suite_filters(): void {
+		$contents = "Feature: Localized and suite filtered\n";
+		for ( $i = 1; $i <= 4; $i++ ) {
+			$contents .= "\n  @require-sqlite @skip-windows\n  Scenario: Excluded by tag-expression {$i}\n    Given an empty directory\n";
+		}
+		for ( $i = 1; $i <= 2; $i++ ) {
+			$contents .= "\n  @require-sqlite\n  Scenario: Kept SQLite {$i}\n    Given an empty directory\n";
+		}
+		file_put_contents( $this->temp_dir . '/features/expr.feature', $contents );
+
+		$localized = $this->run_parallel(
+			4,
+			[ '--tags=@require-sqlite', '--tag-expression=not @skip-windows', '--lang=fr' ]
+		);
+		$this->assertSame( 0, $localized['exit_code'], $localized['output'] );
+		$this->assertStringNotContainsString( 'No specifications found', $localized['output'] );
+
+		// Suite-configured filters in behat.yml can also leave individual chunks empty.
+		file_put_contents(
+			$this->temp_dir . '/behat.yml',
+			"default:\n  suites:\n    default:\n      contexts: []\n      filters:\n        tags: '~@suite-excluded'\n"
+		);
+		$suite_contents = "Feature: Suite filter\n";
+		for ( $i = 1; $i <= 6; $i++ ) {
+			$suite_contents .= "\n  @suite-excluded\n  Scenario: Suite excluded {$i}\n    Given an empty directory\n";
+		}
+		$suite_contents .= "\n  Scenario: Suite kept\n    Given an empty directory\n";
+		file_put_contents( $this->temp_dir . '/features/expr.feature', $suite_contents );
+
+		$suite_filtered = $this->run_parallel( 4 );
+		$this->assertSame( 0, $suite_filtered['exit_code'], $suite_filtered['output'] );
+		$this->assertStringNotContainsString( 'No specifications found', $suite_filtered['output'] );
+	}
+
+	public function test_single_scenario_parallel_run_updates_and_clears_failure_tracking(): void {
+		$contents = "Feature: Single match\n"
+			. "\n  @require-mysql\n  Scenario: Only MySQL scenario\n    Given an empty directory\n"
+			. "\n  Scenario: Other scenario\n    Given an empty directory\n";
+		file_put_contents( $this->temp_dir . '/features/single.feature', $contents );
+
+		$failures_file = $this->temp_dir . '/tmp/wp-cli-test-parallel-failures.scenarios';
+		file_put_contents(
+			$failures_file,
+			"features/old1.feature:3\nfeatures/old2.feature:3\nfeatures/old3.feature:3\nfeatures/old4.feature:3\n"
+		);
+
+		// A failing single-scenario parallel run must overwrite stale failures with only the new failure.
+		$fail = $this->run_parallel( 4, [ '--tags=@require-mysql', '--strict' ] );
+		$this->assertNotSame( 0, $fail['exit_code'], $fail['output'] );
+		$this->assertFileExists( $failures_file );
+		$recorded = array_values( array_filter( explode( "\n", (string) file_get_contents( $failures_file ) ) ) );
+		$this->assertSame( [ 'features/single.feature:4' ], $recorded );
+
+		// A subsequent passing single-scenario parallel run must remove the failures file.
+		$pass = $this->run_parallel( 4, [ '--tags=@require-mysql' ] );
+		$this->assertSame( 0, $pass['exit_code'], $pass['output'] );
+		$this->assertFileDoesNotExist( $failures_file );
 	}
 
 	public function test_all_shared_parallel_run_uses_worker_zero_and_records_failures(): void {
