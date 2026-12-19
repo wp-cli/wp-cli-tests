@@ -560,8 +560,14 @@ class FeatureContext implements Context, LegacyAnnotations {
 		$trust_project_config               = getenv( 'WP_CLI_TRUST_PROJECT_CONFIG' );
 		$env['WP_CLI_TRUST_PROJECT_CONFIG'] = false !== $trust_project_config ? $trust_project_config : '1';
 
-		$env = array_filter(
-			array_merge( $env, self::get_php_tuning_env_variables(), self::get_xdebug_env_variables() ),
+		$tuning_env = self::get_php_tuning_env_variables();
+		$env        = array_filter(
+			array_merge(
+				$env,
+				$tuning_env,
+				self::get_sys_temp_dir_env_variables( $tuning_env ),
+				self::get_xdebug_env_variables()
+			),
 			static function ( $value ) {
 				return null !== $value;
 			}
@@ -733,6 +739,61 @@ class FeatureContext implements Context, LegacyAnnotations {
 		$env['PHP_INI_SCAN_DIR'] = ( '' !== $scan_dirs ? $scan_dirs . PATH_SEPARATOR : '' ) . $config_dir;
 
 		return $env;
+	}
+
+	/**
+	 * Propagate a process-local `sys_temp_dir` INI setting to nested PHP processes.
+	 *
+	 * Parallel workers pass `-d sys_temp_dir="<worker_tmp>"` so `sys_get_temp_dir()`
+	 * stays isolated even when the host php.ini configures `sys_temp_dir` (which takes
+	 * precedence over TMPDIR/TEMP/TMP). That `-d` flag only applies to the Behat worker
+	 * itself, so we expose the same value to spawned `wp` / PHP subprocesses via a
+	 * scanned INI directory.
+	 *
+	 * @param array<string, string|null> $tuning_env Environment variables already produced by get_php_tuning_env_variables().
+	 * @return array<string, string>
+	 */
+	private static function get_sys_temp_dir_env_variables( array $tuning_env ): array {
+		$configured = (string) ini_get( 'sys_temp_dir' );
+		if ( '' === $configured || false !== strpbrk( $configured, "\"\r\n" ) ) {
+			return [];
+		}
+
+		$temp_dir = rtrim( sys_get_temp_dir(), '/\\' );
+		$key      = substr( md5( $configured ), 0, 8 );
+		$ini_dir  = $temp_dir . DIRECTORY_SEPARATOR . "wp-cli-test-php-temp-dir-{$key}";
+
+		// PHP splits PHP_INI_SCAN_DIR on PATH_SEPARATOR, so a scan directory containing it
+		// cannot be represented without breaking directory lookup.
+		if ( false !== strpos( $ini_dir, PATH_SEPARATOR ) ) {
+			return [];
+		}
+
+		if ( ! is_dir( $ini_dir ) && ! @mkdir( $ini_dir, 0777, true ) && ! is_dir( $ini_dir ) ) {
+			return [];
+		}
+
+		$ini_file = $ini_dir . DIRECTORY_SEPARATOR . 'zz-wp-cli-tests-temp-dir.ini';
+		$content  = "sys_temp_dir = \"{$configured}\"\n";
+		if ( ! is_file( $ini_file ) || file_get_contents( $ini_file ) !== $content ) {
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort INI write; fall back cleanly on failure.
+			if ( false === @file_put_contents( $ini_file, $content ) ) {
+				return [];
+			}
+		}
+
+		if ( isset( $tuning_env['PHP_INI_SCAN_DIR'] ) ) {
+			$scan_dirs = $tuning_env['PHP_INI_SCAN_DIR'];
+		} else {
+			$scan_dirs = getenv( 'PHP_INI_SCAN_DIR' );
+			if ( false === $scan_dirs ) {
+				$scan_dirs = PHP_CONFIG_FILE_SCAN_DIR;
+			}
+		}
+
+		return [
+			'PHP_INI_SCAN_DIR' => ( '' !== $scan_dirs ? $scan_dirs . PATH_SEPARATOR : '' ) . $ini_dir,
+		];
 	}
 
 	/**

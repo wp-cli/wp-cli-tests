@@ -131,20 +131,21 @@ class TestBehatParallel extends TestCase {
 		);
 
 		$this->assertSame(
-			array_merge( [ PHP_BINARY, '-d', 'sys_temp_dir=D:\\Temp\\worker-1', 'vendor/bin/behat' ], $special_args ),
-			wp_cli_tests_behat_command_args( $special_args, 'D:\\Temp\\worker-1' )
+			array_merge( [ PHP_BINARY, '-d', 'sys_temp_dir="D:\\Temp;Staging!&(1)\\worker-1"', 'vendor/bin/behat' ], $special_args ),
+			wp_cli_tests_behat_command_args( $special_args, 'D:\\Temp;Staging!&(1)\\worker-1' )
 		);
 
-		$php74_cmd = wp_cli_tests_behat_command( $special_args, 'D:\\Temp\\worker-1', true, '7.4.0' );
+		$php74_cmd = wp_cli_tests_behat_command( $special_args, 'D:\\Temp;Staging!&(1)\\worker-1', true, '7.4.0' );
 		$this->assertIsArray( $php74_cmd );
-		$this->assertSame( 'sys_temp_dir=D:\\Temp\\worker-1', $php74_cmd[2] );
+		$this->assertSame( 'sys_temp_dir="D:\\Temp;Staging!&(1)\\worker-1"', $php74_cmd[2] );
 		$this->assertContains( '--name=say "hi" 100%! now', $php74_cmd );
 		$this->assertContains( 'path with spaces', $php74_cmd );
 
-		$php73_win_cmd = wp_cli_tests_behat_command( [ '--strict' ], '/tmp/w1', true, '7.3.33' );
+		$php73_win_cmd = wp_cli_tests_behat_command( [ '--strict' ], 'D:\\Temp\\w1', true, '7.3.33' );
 		$this->assertIsString( $php73_win_cmd );
 		$this->assertStringStartsWith( '"', $php73_win_cmd );
 		$this->assertStringEndsWith( '"', $php73_win_cmd );
+		$this->assertStringContainsString( 'sys_temp_dir=D:\\Temp\\w1', $php73_win_cmd );
 
 		if ( version_compare( PHP_VERSION, '7.4', '>=' ) ) {
 			$roundtrip_args = [ 'say "hi"', '100% done!', 'path with spaces' ];
@@ -162,9 +163,12 @@ class TestBehatParallel extends TestCase {
 	}
 
 	public function test_sys_temp_dir_ini_override_isolates_worker_temp_dir(): void {
-		$root     = Utils\get_temp_dir() . uniqid( 'wp-cli-test-sys-temp-dir-', true );
+		$root = Utils\get_temp_dir() . uniqid( 'wp-cli-test-sys-temp-dir-', true );
+		// Include INI-special characters (`;`, `!`, `&`, parentheses) to ensure quoting
+		// prevents PHP from truncating or misparsing the directive value.
+		$special  = 'isolated;stage!&(1)';
 		$decoy    = $root . DIRECTORY_SEPARATOR . 'decoy';
-		$isolated = $root . DIRECTORY_SEPARATOR . 'isolated';
+		$isolated = $root . DIRECTORY_SEPARATOR . $special;
 		mkdir( $decoy, 0777, true );
 		mkdir( $isolated, 0777, true );
 
@@ -172,10 +176,11 @@ class TestBehatParallel extends TestCase {
 			$decoy_real    = (string) realpath( $decoy );
 			$isolated_real = (string) realpath( $isolated );
 
-			// Passing `-d sys_temp_dir=<isolated>` after an earlier `sys_temp_dir`
+			// Passing `-d sys_temp_dir="<isolated>"` after an earlier `sys_temp_dir`
 			// setting and decoy TMPDIR/TEMP/TMP env vars must still resolve to <isolated>.
-			$args    = [ PHP_BINARY, '-d', 'sys_temp_dir=' . $decoy_real, '-d', 'sys_temp_dir=' . $isolated_real, '-r', 'echo sys_get_temp_dir();' ];
-			$command = version_compare( PHP_VERSION, '7.4', '>=' )
+			$cmd_args = wp_cli_tests_behat_command_args( [], $isolated_real );
+			$args     = [ PHP_BINARY, '-d', 'sys_temp_dir="' . $decoy_real . '"', $cmd_args[1], $cmd_args[2], '-r', 'echo sys_get_temp_dir();' ];
+			$command  = version_compare( PHP_VERSION, '7.4', '>=' )
 				? $args
 				: wp_cli_tests_proc_open_command( implode( ' ', array_map( 'escapeshellarg', $args ) ) );
 
@@ -203,6 +208,84 @@ class TestBehatParallel extends TestCase {
 			fclose( $pipes[1] );
 			$this->assertSame( 0, proc_close( $process ) );
 			$this->assertSame( $isolated_real, realpath( $stdout ) );
+		} finally {
+			$this->remove_dir( $root );
+		}
+	}
+
+	public function test_feature_context_propagates_sys_temp_dir_to_nested_php_processes(): void {
+		$root     = Utils\get_temp_dir() . uniqid( 'wp-cli-test-nested-temp-', true );
+		$decoy    = $root . DIRECTORY_SEPARATOR . 'decoy';
+		$isolated = $root . DIRECTORY_SEPARATOR . 'worker-isolated';
+		mkdir( $decoy, 0777, true );
+		mkdir( $isolated, 0777, true );
+
+		try {
+			$decoy_real    = (string) realpath( $decoy );
+			$isolated_real = (string) realpath( $isolated );
+			$custom_ini    = $root . DIRECTORY_SEPARATOR . 'host.ini';
+			file_put_contents( $custom_ini, "sys_temp_dir = \"{$decoy_real}\"\n" );
+
+			$autoload = dirname( __DIR__, 2 ) . DIRECTORY_SEPARATOR . 'vendor' . DIRECTORY_SEPARATOR . 'autoload.php';
+			$probe    = <<<'PHP'
+require $argv[1];
+$fn = Closure::bind(
+	static function () {
+		return WP_CLI\Tests\Context\FeatureContext::get_sys_temp_dir_env_variables( [] );
+	},
+	null,
+	WP_CLI\Tests\Context\FeatureContext::class
+);
+$extra = $fn();
+$child_env = array_merge( getenv(), $extra );
+$cmd = version_compare( PHP_VERSION, '7.4', '>=' )
+	? [ PHP_BINARY, '-r', 'echo sys_get_temp_dir();' ]
+	: escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( 'echo sys_get_temp_dir();' );
+$p = proc_open( $cmd, [ 1 => [ 'pipe', 'w' ] ], $pipes, null, $child_env );
+$out = stream_get_contents( $pipes[1] );
+fclose( $pipes[1] );
+proc_close( $p );
+echo $out;
+PHP;
+
+			$worker_cmd = wp_cli_tests_behat_command_args( [], $isolated_real );
+			$args       = [ PHP_BINARY, $worker_cmd[1], $worker_cmd[2], '-r', $probe, '--', $autoload ];
+			$command    = version_compare( PHP_VERSION, '7.4', '>=' )
+				? $args
+				: wp_cli_tests_proc_open_command( implode( ' ', array_map( 'escapeshellarg', $args ) ) );
+
+			$env = getenv();
+			if ( DIRECTORY_SEPARATOR === '\\' ) {
+				foreach ( array_keys( $env ) as $key ) {
+					if ( in_array( strtoupper( (string) $key ), [ 'TMPDIR', 'TEMP', 'TMP', 'PHPRC', 'PHP_INI_SCAN_DIR' ], true ) ) {
+						unset( $env[ $key ] );
+					}
+				}
+			} else {
+				unset( $env['PHPRC'], $env['PHP_INI_SCAN_DIR'] );
+			}
+			$env['PHPRC']  = $custom_ini;
+			$env['TMPDIR'] = $isolated_real;
+			$env['TEMP']   = $isolated_real;
+			$env['TMP']    = $isolated_real;
+
+			$process = proc_open(
+				$command,
+				[
+					1 => [ 'pipe', 'w' ],
+					2 => [ 'pipe', 'w' ],
+				],
+				$pipes,
+				null,
+				$env
+			);
+			$this->assertIsResource( $process );
+			$stdout = (string) stream_get_contents( $pipes[1] );
+			$stderr = (string) stream_get_contents( $pipes[2] );
+			fclose( $pipes[1] );
+			fclose( $pipes[2] );
+			$this->assertSame( 0, proc_close( $process ), $stderr );
+			$this->assertSame( $isolated_real, realpath( $stdout ), "Child PHP resolved '{$stdout}' instead of '{$isolated_real}'. Stderr: {$stderr}" );
 		} finally {
 			$this->remove_dir( $root );
 		}

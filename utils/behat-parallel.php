@@ -179,20 +179,24 @@ function wp_cli_tests_restart_without_docker( array $user_args, $rerun_paths ) {
 /**
  * Build the argument vector to run Behat with the given arguments.
  *
- * When a worker temporary directory is provided, `-d sys_temp_dir=<dir>` is
+ * When a worker temporary directory is provided, `-d sys_temp_dir="<dir>"` is
  * passed to PHP so `sys_get_temp_dir()` resolves to that directory even when
- * php.ini sets `sys_temp_dir` (which otherwise overrides TMPDIR/TEMP/TMP).
+ * php.ini sets `sys_temp_dir` (which otherwise overrides TMPDIR/TEMP/TMP) or
+ * the path contains INI-special characters like `;`, `!`, `&`, or parentheses.
  *
  * @param array<string> $args       Arguments to pass to Behat.
  * @param string|null   $worker_tmp Optional. Worker-specific temporary directory.
+ * @param bool          $quote_ini  Optional. Double-quote the INI value (disable only for Windows PHP < 7.4 escapeshellarg).
  * @return array<string>
  */
-function wp_cli_tests_behat_command_args( array $args, $worker_tmp = null ) {
+function wp_cli_tests_behat_command_args( array $args, $worker_tmp = null, $quote_ini = true ) {
 	$command = [ PHP_BINARY ];
 
 	if ( null !== $worker_tmp && '' !== $worker_tmp ) {
 		$command[] = '-d';
-		$command[] = 'sys_temp_dir=' . $worker_tmp;
+		$command[] = $quote_ini && false === strpos( $worker_tmp, '"' )
+			? 'sys_temp_dir="' . $worker_tmp . '"'
+			: 'sys_temp_dir=' . $worker_tmp;
 	}
 
 	$command[] = 'vendor/bin/behat';
@@ -215,16 +219,19 @@ function wp_cli_tests_behat_command_args( array $args, $worker_tmp = null ) {
  * @return array<string>|string
  */
 function wp_cli_tests_behat_command( array $args, $worker_tmp = null, $is_windows = null, $php_version = null ) {
-	$command_args = wp_cli_tests_behat_command_args( $args, $worker_tmp );
-	$version      = null === $php_version ? PHP_VERSION : $php_version;
+	$windows = null === $is_windows ? 'Windows' === PHP_OS_FAMILY : $is_windows;
+	$version = null === $php_version ? PHP_VERSION : $php_version;
 
 	if ( version_compare( $version, '7.4', '>=' ) ) {
-		return $command_args;
+		return wp_cli_tests_behat_command_args( $args, $worker_tmp, true );
 	}
 
-	$command = implode( ' ', array_map( 'escapeshellarg', $command_args ) );
+	// On Windows PHP < 7.4, escapeshellarg() replaces double quotes with spaces, so leave
+	// the INI value unquoted on that legacy fallback path.
+	$command_args = wp_cli_tests_behat_command_args( $args, $worker_tmp, ! $windows );
+	$command      = implode( ' ', array_map( 'escapeshellarg', $command_args ) );
 
-	return wp_cli_tests_proc_open_command( $command, $is_windows, $version );
+	return wp_cli_tests_proc_open_command( $command, $windows, $version );
 }
 
 /**
