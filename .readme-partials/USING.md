@@ -312,6 +312,8 @@ WP_CLI_TEST_DOCKER=auto WP_CLI_TEST_PARALLEL=4 composer behat
 
 Docker is not used on Windows, when collecting code coverage, when step debugging, when Docker is not available, when the image cannot be built or when the database server cannot be identified.
 
+With `WP_CLI_TEST_DOCKER=auto`, Docker is also skipped when the total expected cost of the scenarios to run is below `1200`, since container setup overhead outweighs what containers save for small suites. In that case the runner reports why and falls back to parallel workers on the host (or serial execution when worker databases cannot be created). Set `WP_CLI_TEST_DOCKER_MIN_COST` to override the threshold, or to `0` to disable it. Explicit Docker runs (`WP_CLI_TEST_DOCKER=1`), runs targeting another PHP version via `WP_CLI_TEST_DOCKER_PHP`, and runs requesting a specific database image via `WP_CLI_TEST_DOCKER_DB` never skip Docker for suite size.
+
 Each worker gets its own network, temporary directory and database server, of the same type and version as the one configured through the `WP_CLI_TEST_DB*` variables (or set the image through `WP_CLI_TEST_DOCKER_DB`, e.g. `mysql:8.0`, so that the host needs neither a database server nor a client). Nothing is shared between workers, so they can run any scenario. The database servers keep their data in memory. Scenarios selected by path or name run in a single container.
 
 The containers are removed when the run ends, also when it is stopped with Ctrl+C or a termination signal (with the `pcntl` extension). Containers of a run that was killed outright are removed by the next run on the same host, which only removes those whose run is no longer going.
