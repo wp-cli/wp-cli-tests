@@ -376,19 +376,19 @@ Feature: Test that WP-CLI Behat steps work as expected
       """
     Then the wp-includes/wp-cli-test-marker.php file should exist
 
-    When I run `php -r 'echo is_link("wp-includes") ? "link" : "dir";'`
+    When I run `php -r "echo is_link('wp-includes') ? 'link' : 'dir';"`
     Then STDOUT should be:
       """
       dir
       """
 
-    When I run `php -r 'echo is_link("wp-admin/includes") ? "link" : "dir";'`
+    When I run `php -r "echo is_link('wp-admin/includes') ? 'link' : 'dir';"`
     Then STDOUT should be:
       """
       dir
       """
 
-    When I run `php -r 'echo empty( glob( sys_get_temp_dir() . "/wp-cli-test-core-download-cache*/wp-includes/wp-cli-test-marker.php" ) ) ? "clean" : "mutated";'`
+    When I run `php -r "echo empty( glob( sys_get_temp_dir() . '/wp-cli-test-core-download-cache*/wp-includes/wp-cli-test-marker.php' ) ) ? 'clean' : 'mutated';"`
     Then STDOUT should be:
       """
       clean
