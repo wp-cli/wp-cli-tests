@@ -20,6 +20,7 @@ use WP_CLI\Utils;
 class TestPcovCoverage extends TestCase {
 
 	const VARIABLES = [
+		'WP_CLI_BIN_DIR',
 		'WP_CLI_TEST_COVERAGE',
 		'WP_CLI_TEST_COVERAGE_DIR',
 		'WP_CLI_TEST_COVERAGE_ID',
@@ -321,18 +322,9 @@ class TestPcovCoverage extends TestCase {
 			FeatureContext::class
 		);
 
-		$prime_suite_env = Closure::bind(
-			static function ( string $proj ): array {
-				if ( null !== FeatureContext::$process_env_variables ) {
-					return FeatureContext::$process_env_variables;
-				}
-				$run_dir                               = FeatureContext::get_coverage_run_dir( $proj, true );
-				$filter_file                           = FeatureContext::write_coverage_filter_file( $proj, $run_dir );
-				FeatureContext::$process_env_variables = [
-					'WP_CLI_TEST_COVERAGE_DIR'         => $run_dir,
-					'WP_CLI_TEST_COVERAGE_FILTER_FILE' => (string) $filter_file,
-				];
-				return FeatureContext::$process_env_variables;
+		$build_suite_env = Closure::bind(
+			static function (): array {
+				return FeatureContext::get_process_env_variables( true );
 			},
 			null,
 			FeatureContext::class
@@ -349,9 +341,15 @@ class TestPcovCoverage extends TestCase {
 		$saved = $save_and_reset( $project_dir );
 
 		try {
+			// Verify default binary discovery remains cached across repeated calls with WP_CLI_BIN_DIR unset.
+			$bin_first  = FeatureContext::get_bin_path();
+			$bin_second = FeatureContext::get_bin_path();
+			$this->assertNotEmpty( $bin_first );
+			$this->assertSame( $bin_first, $bin_second );
+
 			// Suite 1: shell-only (produces no coverage files), then merges & resets state.
-			$suite1_env = $prime_suite_env( $project_dir );
-			$suite1_dir = $suite1_env['WP_CLI_TEST_COVERAGE_DIR'];
+			$suite1_env = $build_suite_env();
+			$suite1_dir = (string) $suite1_env['WP_CLI_TEST_COVERAGE_DIR'];
 			$this->assertTrue( $is_env_cached() );
 			$this->assertDirectoryExists( $suite1_dir );
 
@@ -361,12 +359,12 @@ class TestPcovCoverage extends TestCase {
 			$this->assertDirectoryDoesNotExist( $suite1_dir );
 			$this->assertFileDoesNotExist( "{$logs_dir}/behat-coverage.xml" );
 
-			// Suite 2: allocates a fresh coverage directory and produces the Clover report.
-			$suite2_env = $prime_suite_env( $project_dir );
-			$suite2_dir = $suite2_env['WP_CLI_TEST_COVERAGE_DIR'];
+			// Suite 2: real get_process_env_variables() must succeed again and allocate a fresh directory.
+			$suite2_env = $build_suite_env();
+			$suite2_dir = (string) $suite2_env['WP_CLI_TEST_COVERAGE_DIR'];
 			$this->assertNotSame( $suite1_dir, $suite2_dir );
 			$this->assertDirectoryExists( $suite2_dir );
-			$this->assertFileExists( $suite2_env['WP_CLI_TEST_COVERAGE_FILTER_FILE'] );
+			$this->assertFileExists( (string) $suite2_env['WP_CLI_TEST_COVERAGE_FILTER_FILE'] );
 
 			wp_cli_tests_coverage_append_raw_record(
 				"{$suite2_dir}/raw.jsonl",

@@ -877,9 +877,10 @@ class FeatureContext implements Context, LegacyAnnotations {
 			return $bin_path;
 		}
 
-		$bin_path = getenv( 'WP_CLI_BIN_DIR' );
+		$env_bin_path = getenv( 'WP_CLI_BIN_DIR' );
 
-		if ( ! empty( $bin_path ) ) {
+		if ( is_string( $env_bin_path ) && '' !== $env_bin_path ) {
+			$bin_path = $env_bin_path;
 			return $bin_path;
 		}
 
@@ -893,7 +894,8 @@ class FeatureContext implements Context, LegacyAnnotations {
 		foreach ( $bin_paths as $path ) {
 			$full_bin_path = $path . DIRECTORY_SEPARATOR . $bin;
 			if ( is_file( $full_bin_path ) && ( Utils\is_windows() || is_executable( $full_bin_path ) ) ) {
-				return $path;
+				$bin_path = $path;
+				return $bin_path;
 			}
 		}
 
@@ -903,9 +905,10 @@ class FeatureContext implements Context, LegacyAnnotations {
 	/**
 	 * Get the environment variables required for launched `wp` processes.
 	 *
+	 * @param bool|null $has_pcov Optional override for whether PCOV is active, used by tests.
 	 * @return array<string, string|int>
 	 */
-	private static function get_process_env_variables(): array {
+	private static function get_process_env_variables( ?bool $has_pcov = null ): array {
 		if ( null !== self::$process_env_variables ) {
 			return self::$process_env_variables;
 		}
@@ -963,10 +966,9 @@ class FeatureContext implements Context, LegacyAnnotations {
 		);
 
 		if ( self::running_with_code_coverage() ) {
-			$runtime             = new Runtime();
-			$has_pcov            = $runtime->hasPCOV();
-			$uses_pcov_coverage  = self::will_use_pcov_coverage( $has_pcov );
-			$has_coverage_driver = $runtime->hasXdebug() || $uses_pcov_coverage;
+			$has_pcov_active     = null !== $has_pcov ? $has_pcov : self::has_pcov();
+			$uses_pcov_coverage  = self::will_use_pcov_coverage( $has_pcov_active );
+			$has_coverage_driver = $uses_pcov_coverage || ( new Runtime() )->hasXdebug();
 
 			if ( ! $has_coverage_driver ) {
 				throw new RuntimeException( 'No coverage driver available. Re-run script with `--xdebug` flag, i.e. `composer behat -- --xdebug`.' );
@@ -1013,7 +1015,7 @@ class FeatureContext implements Context, LegacyAnnotations {
 		$trust_project_config               = getenv( 'WP_CLI_TRUST_PROJECT_CONFIG' );
 		$env['WP_CLI_TRUST_PROJECT_CONFIG'] = false !== $trust_project_config ? $trust_project_config : '1';
 
-		$tuning_env = self::get_php_tuning_env_variables();
+		$tuning_env = self::get_php_tuning_env_variables( $has_pcov );
 		$env        = array_filter(
 			array_merge(
 				$env,
