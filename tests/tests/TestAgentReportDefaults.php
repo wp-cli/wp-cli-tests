@@ -70,7 +70,11 @@ class TestAgentReportDefaults extends TestCase {
 			[ 1 => [ 'pipe', 'w' ] ],
 			$pipes,
 			$this->temp_dir,
-			[ 'PATH' => (string) getenv( 'PATH' ) ]
+			[
+				'PATH'                 => (string) getenv( 'PATH' ),
+				// Disable the default PHPCS cache flag so this test only observes report flags.
+				'WP_CLI_TEST_NO_CACHE' => '1',
+			]
 		);
 		$this->assertIsResource( $process );
 
@@ -88,18 +92,18 @@ class TestAgentReportDefaults extends TestCase {
 	 */
 	public static function data_environments(): array {
 		return [
-			'no agent'                  => [ [], '' ],
-			'Claude Code'               => [ [ 'CLAUDECODE' => '1' ], '-q --report=emacs' ],
-			'generic AI_AGENT marker'   => [ [ 'AI_AGENT' => 'some-agent' ], '-q --report=emacs' ],
-			'Antigravity'               => [ [ 'ANTIGRAVITY_AGENT' => '1' ], '-q --report=emacs' ],
+			'no agent'                  => [ [], '--no-cache' ],
+			'Claude Code'               => [ [ 'CLAUDECODE' => '1' ], '-q --report=emacs --no-cache' ],
+			'generic AI_AGENT marker'   => [ [ 'AI_AGENT' => 'some-agent' ], '-q --report=emacs --no-cache' ],
+			'Antigravity'               => [ [ 'ANTIGRAVITY_AGENT' => '1' ], '-q --report=emacs --no-cache' ],
 			'agent opted out'           => [
 				[
 					'CLAUDECODE'        => '1',
 					'WP_CLI_TEST_QUIET' => '',
 				],
-				'',
+				'--no-cache',
 			],
-			'quiet asked for by a user' => [ [ 'WP_CLI_TEST_QUIET' => '1' ], '-q --report=emacs' ],
+			'quiet asked for by a user' => [ [ 'WP_CLI_TEST_QUIET' => '1' ], '-q --report=emacs --no-cache' ],
 		];
 	}
 

@@ -244,14 +244,6 @@ function extract_feature_php( $source_dir, $target_dir ) {
 		return false;
 	}
 
-	// The manifest is written by this script alone, so it goes on its own.
-	$manifest = $target_dir . '/' . MANIFEST_FILE;
-	if ( is_file( $manifest ) ) {
-		unlink( $manifest );
-	}
-
-	remove_extracted_files( $target_dir, EXTRACTED_FILE_PATTERN );
-
 	$success = true;
 	$blocks  = [];
 	$skipped = [];
@@ -304,6 +296,8 @@ function extract_feature_php( $source_dir, $target_dir ) {
 		'skipped'    => $skipped,
 	];
 
+	$keep = [];
+
 	foreach ( $blocks as $key => $block ) {
 		$relative_target = 'batch' . $assignment[ $key ] . '/' . $block['name'];
 		$target_file     = $target_dir . '/' . $relative_target;
@@ -315,14 +309,17 @@ function extract_feature_php( $source_dir, $target_dir ) {
 			continue;
 		}
 
-		if ( false === file_put_contents( $target_file, $block['source'] ) ) {
+		if ( ! write_file_if_changed( $target_file, $block['source'] ) ) {
 			fwrite( STDERR, sprintf( 'Could not write "%s".', $target_file ) . PHP_EOL );
 			$success = false;
 			continue;
 		}
 
+		$keep[ normalize_path( $target_file ) ] = true;
 		$manifest['blocks'][ $relative_target ] = $block['feature'];
 	}
+
+	remove_extracted_files( $target_dir, EXTRACTED_FILE_PATTERN, $keep );
 
 	if ( ! is_dir( $target_dir ) && ! mkdir( $target_dir, 0777, true ) && ! is_dir( $target_dir ) ) {
 		fwrite( STDERR, sprintf( 'Could not create directory "%s".', $target_dir ) . PHP_EOL );
@@ -331,7 +328,7 @@ function extract_feature_php( $source_dir, $target_dir ) {
 
 	$encoded = json_encode( $manifest );
 
-	if ( false === $encoded || false === file_put_contents( $target_dir . '/' . MANIFEST_FILE, $encoded ) ) {
+	if ( false === $encoded || ! write_file_if_changed( $target_dir . '/' . MANIFEST_FILE, $encoded ) ) {
 		fwrite( STDERR, sprintf( 'Could not write the manifest to "%s".', $target_dir ) . PHP_EOL );
 		return false;
 	}

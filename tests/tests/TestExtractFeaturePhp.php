@@ -551,6 +551,140 @@ class TestExtractFeaturePhp extends FeatureFilesTestCase {
 		$this->assertSame( $contents, file_get_contents( $feature_file ) );
 	}
 
+	public function test_extraction_preserves_mtime_of_unchanged_files_and_removes_stale_blocks(): void {
+		$this->create_feature_file(
+			'example.feature',
+			"Feature: Example\n"
+			. "  Scenario: Two blocks\n"
+			. "    Given a first.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$foo = 'bar';\n"
+			. "      \"\"\"\n"
+			. "    And a second.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$baz = 'qux';\n"
+			. "      \"\"\"\n"
+		);
+
+		$result = $this->run_script( array( 'extract', 'features', 'extracted' ) );
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+
+		$first_file  = $this->target_dir . '/example.feature_L4_E7_HASPHP.php';
+		$second_file = $this->target_dir . '/example.feature_L9_E12_HASPHP.php';
+
+		$past = time() - 3600;
+		touch( $first_file, $past );
+		touch( $second_file, $past );
+		clearstatcache();
+
+		$result = $this->run_script( array( 'extract', 'features', 'extracted' ) );
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+
+		clearstatcache();
+		$this->assertSame( $past, filemtime( $first_file ) );
+		$this->assertSame( $past, filemtime( $second_file ) );
+
+		// Remove the second block while leaving the first block unchanged.
+		$this->create_feature_file(
+			'example.feature',
+			"Feature: Example\n"
+			. "  Scenario: One block\n"
+			. "    Given a first.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$foo = 'bar';\n"
+			. "      \"\"\"\n"
+		);
+
+		$result = $this->run_script( array( 'extract', 'features', 'extracted' ) );
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+
+		clearstatcache();
+		$this->assertSame( $past, filemtime( $first_file ) );
+		$this->assertFileDoesNotExist( $second_file );
+	}
+
+	public function test_extraction_refuses_to_write_through_symlink(): void {
+		if ( '\\' === DIRECTORY_SEPARATOR ) {
+			$this->markTestSkipped( 'Symlink creation requires elevated privileges on Windows.' );
+		}
+
+		$this->create_feature_file(
+			'example.feature',
+			"Feature: Example\n"
+			. "  Scenario: A PHP block\n"
+			. "    Given a test.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$foo = 'bar';\n"
+			. "      \"\"\"\n"
+		);
+
+		$outside = $this->temp_dir . '/outside.txt';
+		file_put_contents( $outside, 'original' );
+
+		mkdir( $this->target_dir );
+		symlink( $outside, $this->target_dir . '/example.feature_L4_E7_HASPHP.php' );
+
+		$result = $this->run_script( array( 'extract', 'features', 'extracted' ) );
+
+		$this->assertSame( 1, $result['exit_code'] );
+		$this->assertStringContainsString( 'Could not write', $result['output'] );
+		$this->assertSame( 'original', file_get_contents( $outside ) );
+	}
+
+	public function test_remove_extracted_files_preserves_active_block_via_inode_and_realpath(): void {
+		if ( '\\' === DIRECTORY_SEPARATOR ) {
+			$this->markTestSkipped( 'Hardlink inode test requires POSIX semantics.' );
+		}
+
+		mkdir( $this->target_dir );
+
+		$upper_path = $this->target_dir . '/Example.feature_L4_E7_HASPHP.php';
+		$lower_path = $this->target_dir . '/example.feature_L4_E7_HASPHP.php';
+		$alias_path = $this->target_dir . '/other.feature_L1_E3_HASPHP.php';
+		$stale_path = $this->target_dir . '/stale.feature_L1_E2_HASPHP.php';
+
+		file_put_contents( $upper_path, "<?php\n\$a = 1;\n" );
+		// On case-sensitive filesystems, simulate a case-only rename by linking
+		// both spellings to the same inode; on case-insensitive filesystems, the
+		// lowercase path already resolves to the existing file.
+		if ( ! file_exists( $lower_path ) ) {
+			$this->assertTrue( link( $upper_path, $lower_path ) );
+		}
+		file_put_contents( $alias_path, "<?php\n\$b = 2;\n" );
+		file_put_contents( $stale_path, "<?php\n\$c = 3;\n" );
+
+		$helper = dirname( dirname( __DIR__ ) ) . '/utils/feature-php-blocks.php';
+		$code   = 'require_once $argv[1]; '
+			. '$keep = [ '
+			. 'WP_CLI\Tests\normalize_path( $argv[3] ) => true, '
+			. 'WP_CLI\Tests\normalize_path( $argv[4] ) => true, '
+			. ']; '
+			. 'WP_CLI\Tests\remove_extracted_files( $argv[2], "/^(.*\\.feature)_L(\\d+)_E(\\d+)_(HASPHP|NOPHP)\\.php$/", $keep );';
+
+		$command = escapeshellarg( PHP_BINARY )
+			. ' -r ' . escapeshellarg( $code )
+			. ' -- '
+			. escapeshellarg( $helper )
+			. ' ' . escapeshellarg( $this->target_dir )
+			. ' ' . escapeshellarg( $lower_path )
+			. ' ' . escapeshellarg( $this->target_dir . '/./other.feature_L1_E3_HASPHP.php' )
+			. ' 2>&1';
+
+		$output    = array();
+		$exit_code = 0;
+		exec( $command, $output, $exit_code );
+
+		$this->assertSame( 0, $exit_code, implode( "\n", $output ) );
+		$this->assertFileExists( $upper_path );
+		$this->assertFileExists( $lower_path );
+		$this->assertFileExists( $alias_path );
+		$this->assertFileDoesNotExist( $stale_path );
+	}
+
 	public function test_extraction_refuses_a_target_that_only_resolves_to_a_root(): void {
 		$contents = "Feature: Example\n"
 			. "  Scenario: A PHP block\n"

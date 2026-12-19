@@ -357,6 +357,10 @@ export WP_CLI_TEST_QUIET=1
 
 ### Controlling the test environment
 
+#### Caching for PHPStan and PHPCS
+
+`composer phpstan` and `composer phpcs` store extracted feature-file blocks and tool caches in package-scoped locations under the system temp directory so repeated runs reuse prior results. Passing `--no-cache` or `--cache[=<file>]` to `composer phpcs` overrides its default cache file. Set `WP_CLI_TEST_NO_CACHE=1` to disable persistent runner caching for both `composer phpcs` and `composer phpstan`.
+
 #### WordPress Version
 
 You can run the tests against a specific version of WordPress by setting the `WP_VERSION` environment variable.

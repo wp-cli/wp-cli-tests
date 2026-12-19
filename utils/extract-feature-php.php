@@ -76,9 +76,8 @@ function extract_feature_php( $source_dir, $target_dir ) {
 		return false;
 	}
 
-	remove_extracted_files( $target_dir, EXTRACTED_FILE_PATTERN );
-
 	$success = true;
+	$keep    = [];
 
 	foreach ( find_feature_files( $source_dir ) as $filepath ) {
 		$relative = substr( $filepath, strlen( $source_dir ) + 1 );
@@ -116,12 +115,17 @@ function extract_feature_php( $source_dir, $target_dir ) {
 				continue;
 			}
 
-			if ( false === file_put_contents( $target_file, render_fixable_block( $block ) ) ) {
+			if ( ! write_file_if_changed( $target_file, render_fixable_block( $block ) ) ) {
 				fwrite( STDERR, sprintf( 'Could not write "%s".', $target_file ) . PHP_EOL );
 				$success = false;
+				continue;
 			}
+
+			$keep[ normalize_path( $target_file ) ] = true;
 		}
 	}
+
+	remove_extracted_files( $target_dir, EXTRACTED_FILE_PATTERN, $keep );
 
 	return $success;
 }
