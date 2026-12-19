@@ -344,10 +344,11 @@ class TestPcovCoverage extends TestCase {
 		}
 
 		$project_dir = $this->create_sample_project();
-		$covered     = "{$project_dir}/src/Covered.php";
-		$helper      = "{$project_dir}/php/helper.php";
-		$command     = "{$project_dir}/sample-command.php";
-		$ignored     = "{$project_dir}/tests/Ignored.php";
+		$covered     = (string) realpath( "{$project_dir}/src/Covered.php" );
+		$uncovered   = (string) realpath( "{$project_dir}/src/Uncovered.php" );
+		$helper      = (string) realpath( "{$project_dir}/php/helper.php" );
+		$command     = (string) realpath( "{$project_dir}/sample-command.php" );
+		$ignored     = (string) realpath( "{$project_dir}/tests/Ignored.php" );
 
 		$process_runs = [
 			// Process 1: exercises first branch of Covered::compute() and sample-command.php.
@@ -439,8 +440,15 @@ class TestPcovCoverage extends TestCase {
 		$this->assertStringContainsString( $covered, $raw_xml );
 		$this->assertStringContainsString( $helper, $raw_xml );
 		$this->assertStringContainsString( $command, $raw_xml );
-		$this->assertStringContainsString( "{$project_dir}/src/Uncovered.php", $raw_xml );
+		$this->assertStringContainsString( $uncovered, $raw_xml );
 		$this->assertStringNotContainsString( $ignored, $raw_xml );
+
+		// Ensure coverage hits were actually recorded (not all uncovered).
+		$raw_line_coverage = $raw_coverage->getData()->lineCoverage();
+		$this->assertArrayHasKey( $covered, $raw_line_coverage );
+		$this->assertNotEmpty( $raw_line_coverage[ $covered ][8] );
+		$this->assertNotEmpty( $raw_line_coverage[ $covered ][12] );
+		$this->assertSame( [], $raw_line_coverage[ $covered ][21] );
 	}
 
 	public function test_mixed_raw_jsonl_and_cov_files_merge_together(): void {
@@ -450,7 +458,7 @@ class TestPcovCoverage extends TestCase {
 		}
 
 		$project_dir   = $this->create_sample_project();
-		$covered       = "{$project_dir}/src/Covered.php";
+		$covered       = (string) realpath( "{$project_dir}/src/Covered.php" );
 		$source_dir    = $this->make_temp_dir( 'wp-cli-test-cov-mixed-' );
 		$project_files = $this->get_project_coverage_files( $project_dir );
 

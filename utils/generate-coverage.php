@@ -81,6 +81,7 @@ if ( $use_raw ) {
 			$matched = [];
 
 			if ( is_array( $waiting ) && ! empty( $waiting ) ) {
+				$is_windows   = '\\' === DIRECTORY_SEPARATOR;
 				$project_root = realpath( $project_dir );
 				if ( false === $project_root ) {
 					$project_root = $project_dir;
@@ -91,7 +92,7 @@ if ( $use_raw ) {
 
 				$dir_prefixes = [];
 				foreach ( [ 'php', 'src' ] as $sub_dir ) {
-					$resolved = realpath( $project_dir . '/' . $sub_dir );
+					$resolved = realpath( $project_dir . DIRECTORY_SEPARATOR . $sub_dir );
 					if ( false !== $resolved && is_dir( $resolved ) ) {
 						$dir_prefixes[] = rtrim( str_replace( '\\', '/', $resolved ), '/' ) . '/';
 					}
@@ -102,18 +103,27 @@ if ( $use_raw ) {
 						continue;
 					}
 
-					$normalized = str_replace( '\\', '/', $file );
+					$candidate  = realpath( $file );
+					$normalized = str_replace( '\\', '/', false !== $candidate ? $candidate : $file );
 
 					if ( '.php' === substr( $normalized, -4 ) ) {
 						foreach ( $dir_prefixes as $prefix ) {
-							if ( 0 === strncmp( $normalized, $prefix, strlen( $prefix ) ) ) {
+							$matches_prefix = $is_windows
+								? 0 === strncasecmp( $normalized, $prefix, strlen( $prefix ) )
+								: 0 === strncmp( $normalized, $prefix, strlen( $prefix ) );
+
+							if ( $matches_prefix ) {
 								$matched[] = $file;
 								continue 2;
 							}
 						}
 					}
 
-					if ( 0 === strncmp( $normalized, $root_prefix, $root_len ) ) {
+					$matches_root = $is_windows
+						? 0 === strncasecmp( $normalized, $root_prefix, $root_len )
+						: 0 === strncmp( $normalized, $root_prefix, $root_len );
+
+					if ( $matches_root ) {
 						$relative = substr( $normalized, $root_len );
 						if ( false === strpos( $relative, '/' ) && false !== strpos( $relative, '-command.php' ) ) {
 							$matched[] = $file;

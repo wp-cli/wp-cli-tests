@@ -393,7 +393,8 @@ class FeatureContext implements Context, LegacyAnnotations {
 	 * @return array<string, array<int, int>>
 	 */
 	private static function aggregate_raw_coverage_files( array $raw_files ): array {
-		$merged = [];
+		$merged         = [];
+		$resolved_paths = [];
 
 		foreach ( $raw_files as $raw_file ) {
 			$handle = fopen( $raw_file, 'rb' );
@@ -423,16 +424,22 @@ class FeatureContext implements Context, LegacyAnnotations {
 							continue;
 						}
 
-						if ( ! isset( $merged[ $file ] ) ) {
-							$merged[ $file ] = [];
+						if ( ! isset( $resolved_paths[ $file ] ) ) {
+							$resolved                = realpath( $file );
+							$resolved_paths[ $file ] = false !== $resolved ? $resolved : $file;
+						}
+						$canonical_file = $resolved_paths[ $file ];
+
+						if ( ! isset( $merged[ $canonical_file ] ) ) {
+							$merged[ $canonical_file ] = [];
 						}
 
 						foreach ( $lines as $line_number => $status ) {
 							$line_number = (int) $line_number;
 							$status      = (int) $status;
 
-							if ( ! isset( $merged[ $file ][ $line_number ] ) || $status > $merged[ $file ][ $line_number ] ) {
-								$merged[ $file ][ $line_number ] = $status;
+							if ( ! isset( $merged[ $canonical_file ][ $line_number ] ) || $status > $merged[ $canonical_file ][ $line_number ] ) {
+								$merged[ $canonical_file ][ $line_number ] = $status;
 							}
 						}
 					}
