@@ -204,7 +204,7 @@ class TestBehatParallel extends TestCase {
 		require_once dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
 
 		$filters = wp_cli_tests_extract_tag_filters(
-			[ '--format', 'progress', '--tags=~@broken&&~@require-extension-imagick&&~@require-php-8.0&&~@require-mysql' ],
+			[ '--format', 'progress', '--tags=~@broken&&~@require-extension-imagick&&~@require-php-8.0&&~@require-bin-svn&&~@require-composer&&~@require-mysql-socket&&~@require-mysql' ],
 			[ '--tags=@require-sqlite', '--tags', '~@slow' ],
 			true
 		);
@@ -214,7 +214,19 @@ class TestBehatParallel extends TestCase {
 			$filters
 		);
 
-		// User-supplied PHP/extension tags are never stripped even in Docker mode.
+		// Under SQLite tags, Docker has no DB container, so ~@require-mysql-socket is retained.
+		$sqlite_filters = wp_cli_tests_extract_tag_filters(
+			[ '--tags=~@broken&&~@require-mysql-socket&&~@require-mysql-or-mariadb&&~@skip-sqlite&&~@require-bin-svn' ],
+			[],
+			true
+		);
+
+		$this->assertSame(
+			[ '~@broken&&~@require-mysql-socket&&~@require-mysql-or-mariadb&&~@skip-sqlite' ],
+			$sqlite_filters
+		);
+
+		// User-supplied PHP/extension/bin tags are never stripped even in Docker mode.
 		$user_php_filters = wp_cli_tests_extract_tag_filters(
 			[ '--tags=~@require-php-8.0' ],
 			[ '--tags', '~@require-php-7.4' ],
@@ -2101,6 +2113,63 @@ GHERKIN;
 		// Cost is 25 * 50 = 1250 >= 1200, so Docker must NOT be skipped based on cost.
 		$this->assertStringNotContainsString( 'is below the Docker threshold', $result['output'] );
 		$this->assertStringContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
+	}
+
+	public function test_docker_fallback_preserves_container_bin_and_mysql_socket_failures(): void {
+		if ( DIRECTORY_SEPARATOR === '\\' ) {
+			$this->markTestSkipped( 'Docker runner fallback tests use POSIX shell scripts.' );
+		}
+
+		$this->init_temp_project( true );
+		mkdir( $this->temp_dir . '/features/nested', 0777, true );
+		file_put_contents(
+			$this->temp_dir . '/features/host-ok.feature',
+			"Feature: Host passing\n\n  Scenario: Passes on host\n    Given an empty directory\n"
+		);
+		file_put_contents(
+			$this->temp_dir . '/features/nested/bin-only.feature',
+			"Feature: Nested bin requirement\n\n  @require-bin-wp_cli_nonexistent_bin_for_test\n  Scenario: Needs container binary\n    Given an empty directory\n"
+		);
+		file_put_contents(
+			$this->temp_dir . '/features/nested/socket-only.feature',
+			"Feature: Nested mysql socket requirement\n\n  @require-mysql-socket\n  Scenario: Needs container mysql socket\n    Given an empty directory\n"
+		);
+
+		$bin_dir = $this->write_fake_docker();
+		$this->write_fake_mysql( $bin_dir, true );
+
+		$failures_file = $this->child_tmp_dir . '/wp-cli-test-parallel-failures.scenarios';
+		file_put_contents(
+			$failures_file,
+			"features/host-ok.feature:3\nfeatures/nested/bin-only.feature:4\nfeatures/nested/socket-only.feature:4\n"
+		);
+
+		$res = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'          => 'auto',
+				'WP_CLI_TEST_PARALLEL'        => '2',
+				'WP_CLI_TEST_DBTYPE'          => 'mysql',
+				'WP_CLI_TEST_DBSOCKET'        => $this->temp_dir . '/missing-mysqld.sock',
+				'WP_CLI_TEST_DOCKER_MIN_COST' => '1200',
+			],
+			$bin_dir,
+			[ '--rerun' ]
+		);
+
+		// Must attempt Docker (not skip for low cost) and, after build failure, preserve both excluded failures.
+		$this->assertSame( 1, $res['exit_code'], $res['output'] );
+		$this->assertStringNotContainsString( 'is below the Docker threshold', $res['output'] );
+		$this->assertStringContainsString( 'FAKE_DOCKER_BUILD', $res['output'] );
+		$this->assertStringContainsString( 'could not be rerun on the host', $res['output'] );
+		$this->assertFileExists( $failures_file );
+		$remaining = array_values( array_filter( explode( "\n", (string) file_get_contents( $failures_file ) ) ) );
+		$this->assertSame(
+			[
+				'features/nested/bin-only.feature:4',
+				'features/nested/socket-only.feature:4',
+			],
+			$remaining
+		);
 	}
 
 	public function test_cost_model_weights_commands_not_docstring_lines(): void {

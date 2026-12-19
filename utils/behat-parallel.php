@@ -307,11 +307,13 @@ function wp_cli_tests_restart_without_docker( array $user_args, $rerun_paths, $s
  *
  * @param array<string> $behat_args            Runner-generated Behat arguments.
  * @param array<string> $user_args             User-supplied Behat arguments.
- * @param bool          $strip_docker_php_tags Whether to strip host PHP version/extension exclusions
+ * @param bool          $strip_docker_env_tags Whether to strip host environment exclusions
+ *                                             (PHP extensions/versions, container-provided tools,
+ *                                             Linux OS tags, and MySQL socket on non-SQLite runs)
  *                                             from runner-generated tags for Docker runs.
  * @return array<string> Non-empty tag expressions (every expression must match).
  */
-function wp_cli_tests_extract_tag_filters( array $behat_args, array $user_args, $strip_docker_php_tags = false ) {
+function wp_cli_tests_extract_tag_filters( array $behat_args, array $user_args, $strip_docker_env_tags = false ) {
 	$extract = static function ( array $args ) {
 		$expressions = [];
 		$count       = count( $args );
@@ -333,13 +335,27 @@ function wp_cli_tests_extract_tag_filters( array $behat_args, array $user_args, 
 	};
 
 	$runner_tags = $extract( $behat_args );
-	if ( $strip_docker_php_tags ) {
+	if ( $strip_docker_env_tags ) {
 		$stripped = [];
 		foreach ( $runner_tags as $expr ) {
-			$expr = (string) preg_replace( '/(^|&&)~@(require-extension-[A-Za-z0-9_]+|(require|less-than)-php-[0-9.]+)/', '', $expr );
-			$expr = trim( $expr, '&' );
-			if ( '' !== $expr ) {
-				$stripped[] = $expr;
+			$parts          = explode( '&&', $expr );
+			$is_sqlite_tags = in_array( '~@require-mysql-or-mariadb', $parts, true )
+				|| in_array( '~@skip-sqlite', $parts, true );
+			$kept_parts     = [];
+			foreach ( $parts as $part ) {
+				if ( '' === $part ) {
+					continue;
+				}
+				if ( preg_match( '/^~@(?:require-extension-[A-Za-z0-9_.+-]+|(?:require|less-than)-php-[0-9.]+|require-opcache-save-comments|require-bin-[A-Za-z0-9_.+-]+|require-composer|require-linux|skip-macos)$/', $part ) ) {
+					continue;
+				}
+				if ( ! $is_sqlite_tags && '~@require-mysql-socket' === $part ) {
+					continue;
+				}
+				$kept_parts[] = $part;
+			}
+			if ( ! empty( $kept_parts ) ) {
+				$stripped[] = implode( '&&', $kept_parts );
 			}
 		}
 		$runner_tags = $stripped;
