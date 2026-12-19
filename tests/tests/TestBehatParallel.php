@@ -6,11 +6,8 @@ use WP_CLI\Tests\TestCase;
 use WP_CLI\Utils;
 
 /**
- * Splitting the scenarios across machines through WP_CLI_TEST_SHARD.
- *
- * The runner is exercised the way run-behat-tests uses it, over feature files in a temporary
- * project. With a single worker, it writes the scenarios of the shard to a list that it hands
- * to Behat, which is what these tests look at. Behat itself runs with --dry-run.
+ * Parallel Behat runner behavior: sharding via WP_CLI_TEST_SHARD and skipping Docker
+ * for small suites under WP_CLI_TEST_DOCKER=auto.
  */
 class TestBehatParallel extends TestCase {
 
@@ -19,40 +16,159 @@ class TestBehatParallel extends TestCase {
 	 */
 	private $temp_dir;
 
+	/**
+	 * @var string|null
+	 */
+	private $child_tmp_dir;
+
+	/**
+	 * Environment variables saved before unit tests that mutate process env.
+	 *
+	 * @var array<string, string|false>
+	 */
+	private $saved_env = [];
+
 	protected function set_up(): void {
 		parent::set_up();
 
-		if ( DIRECTORY_SEPARATOR === '\\' ) {
-			$this->markTestSkipped( 'The runner does not split the scenarios on Windows.' );
-		}
-
-		$this->temp_dir = Utils\get_temp_dir() . uniqid( 'wp-cli-test-behat-parallel-', true );
-		mkdir( $this->temp_dir . '/features', 0777, true );
-		file_put_contents( $this->temp_dir . '/behat.yml', "default:\n  suites:\n    default:\n      contexts: []\n" );
-
-		// The runner loads the Gherkin parser and Behat from the project it runs in.
-		$vendor = dirname( dirname( __DIR__ ) ) . '/vendor';
-		if ( ! @symlink( $vendor, $this->temp_dir . '/vendor' ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Skipped below.
-			$this->markTestSkipped( 'The vendor directory cannot be linked into the temporary project.' );
-		}
+		$this->temp_dir      = null;
+		$this->child_tmp_dir = null;
+		$this->saved_env     = [];
 	}
 
 	protected function tear_down(): void {
-		if ( null === $this->temp_dir ) {
-			parent::tear_down();
-			return;
+		foreach ( $this->saved_env as $name => $value ) {
+			if ( false === $value ) {
+				putenv( $name );
+			} else {
+				putenv( "{$name}={$value}" );
+			}
 		}
 
-		if ( is_link( $this->temp_dir . '/vendor' ) ) {
-			unlink( $this->temp_dir . '/vendor' );
+		if ( null !== $this->temp_dir ) {
+			if ( is_link( $this->temp_dir . '/vendor' ) ) {
+				unlink( $this->temp_dir . '/vendor' );
+			}
+			$this->remove_dir( $this->temp_dir );
 		}
-		$this->remove_dir( $this->get_base_dir() );
-		$this->remove_dir( $this->temp_dir );
 
 		parent::tear_down();
 	}
 
+	public function test_docker_min_cost_default_and_overrides(): void {
+		require_once dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
+
+		$this->set_env( 'WP_CLI_TEST_DOCKER_MIN_COST', false );
+		$this->assertSame( WP_CLI_TESTS_DOCKER_MIN_COST, wp_cli_tests_docker_min_cost() );
+
+		$this->set_env( 'WP_CLI_TEST_DOCKER_MIN_COST', '' );
+		$this->assertSame( WP_CLI_TESTS_DOCKER_MIN_COST, wp_cli_tests_docker_min_cost() );
+
+		$this->set_env( 'WP_CLI_TEST_DOCKER_MIN_COST', '0' );
+		$this->assertSame( 0, wp_cli_tests_docker_min_cost() );
+
+		$this->set_env( 'WP_CLI_TEST_DOCKER_MIN_COST', ' 2500 ' );
+		$this->assertSame( 2500, wp_cli_tests_docker_min_cost() );
+	}
+
+	public function test_scenarios_cost_sums_scenario_costs(): void {
+		require_once dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
+
+		$this->assertSame( 0, wp_cli_tests_scenarios_cost( [] ) );
+		$this->assertSame(
+			175,
+			wp_cli_tests_scenarios_cost(
+				[
+					[
+						'path'   => 'features/a.feature:3',
+						'cost'   => 25,
+						'shared' => false,
+					],
+					[
+						'path'   => 'features/a.feature:10',
+						'cost'   => 150,
+						'shared' => true,
+					],
+				]
+			)
+		);
+	}
+
+	public function test_docker_should_skip_for_cost_logic(): void {
+		require_once dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
+
+		$small        = [
+			[
+				'path'   => 'features/a.feature:3',
+				'cost'   => 100,
+				'shared' => false,
+			],
+		];
+		$at_threshold = [
+			[
+				'path'   => 'features/a.feature:3',
+				'cost'   => WP_CLI_TESTS_DOCKER_MIN_COST,
+				'shared' => false,
+			],
+		];
+		$large        = [
+			[
+				'path'   => 'features/a.feature:3',
+				'cost'   => WP_CLI_TESTS_DOCKER_MIN_COST + 500,
+				'shared' => false,
+			],
+		];
+
+		$this->set_env( 'WP_CLI_TEST_DOCKER_MIN_COST', false );
+		$this->set_env( 'WP_CLI_TEST_DOCKER_PHP', false );
+		$this->set_env( 'WP_CLI_TEST_DOCKER_DB', false );
+
+		// Auto skips below threshold, keeps at or above threshold.
+		$this->set_env( 'WP_CLI_TEST_DOCKER', 'auto' );
+		$this->assertTrue( wp_cli_tests_docker_should_skip_for_cost( $small ) );
+		$this->assertTrue( wp_cli_tests_docker_should_skip_for_cost( [] ) );
+		$this->assertFalse( wp_cli_tests_docker_should_skip_for_cost( $at_threshold ) );
+		$this->assertFalse( wp_cli_tests_docker_should_skip_for_cost( $large ) );
+
+		// Explicit Docker modes never skip regardless of suite size.
+		foreach ( [ '1', 'yes', 'true', 'on', 'force' ] as $mode ) {
+			$this->set_env( 'WP_CLI_TEST_DOCKER', $mode );
+			$this->assertFalse( wp_cli_tests_docker_should_skip_for_cost( $small ), "Mode {$mode} must not skip Docker." );
+		}
+
+		// Disabled Docker does not report skipping for cost.
+		$this->set_env( 'WP_CLI_TEST_DOCKER', '0' );
+		$this->assertFalse( wp_cli_tests_docker_should_skip_for_cost( $small ) );
+
+		// Custom threshold and 0 (disabled) overrides.
+		$this->set_env( 'WP_CLI_TEST_DOCKER', 'auto' );
+		$this->set_env( 'WP_CLI_TEST_DOCKER_MIN_COST', '0' );
+		$this->assertFalse( wp_cli_tests_docker_should_skip_for_cost( $small ) );
+
+		$this->set_env( 'WP_CLI_TEST_DOCKER_MIN_COST', '50' );
+		$this->assertFalse( wp_cli_tests_docker_should_skip_for_cost( $small ) );
+
+		$this->set_env( 'WP_CLI_TEST_DOCKER_MIN_COST', '2000' );
+		$this->assertTrue( wp_cli_tests_docker_should_skip_for_cost( $large ) );
+
+		// Reset threshold to default and check explicit PHP/DB container requests.
+		$this->set_env( 'WP_CLI_TEST_DOCKER_MIN_COST', false );
+		$host_php  = PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION;
+		$other_php = '7.4' === $host_php ? '8.3' : '7.4';
+
+		$this->set_env( 'WP_CLI_TEST_DOCKER_PHP', $other_php );
+		$this->assertFalse( wp_cli_tests_docker_should_skip_for_cost( $small ) );
+
+		$this->set_env( 'WP_CLI_TEST_DOCKER_PHP', $host_php );
+		$this->assertTrue( wp_cli_tests_docker_should_skip_for_cost( $small ) );
+
+		$this->set_env( 'WP_CLI_TEST_DOCKER_PHP', false );
+		$this->set_env( 'WP_CLI_TEST_DOCKER_DB', 'mysql:8.0' );
+		$this->assertFalse( wp_cli_tests_docker_should_skip_for_cost( $small ) );
+	}
+
 	public function test_shards_run_every_scenario_once(): void {
+		$this->init_temp_project();
 		$expected = $this->write_features();
 
 		$picked = [];
@@ -72,6 +188,7 @@ class TestBehatParallel extends TestCase {
 	}
 
 	public function test_shards_are_balanced_by_cost(): void {
+		$this->init_temp_project();
 		$this->write_feature(
 			'install.feature',
 			[
@@ -103,6 +220,7 @@ class TestBehatParallel extends TestCase {
 	}
 
 	public function test_shard_without_scenarios_succeeds(): void {
+		$this->init_temp_project();
 		$this->write_feature( 'only.feature', [ 'The only one' => [ 'Given an empty directory' ] ] );
 
 		$result = $this->run_shard( '2/2' );
@@ -113,6 +231,7 @@ class TestBehatParallel extends TestCase {
 	}
 
 	public function test_invalid_shard_runs_all_scenarios(): void {
+		$this->init_temp_project();
 		$this->write_features();
 
 		$result = $this->run_shard( '3/2' );
@@ -122,11 +241,376 @@ class TestBehatParallel extends TestCase {
 	}
 
 	public function test_selected_scenarios_ignore_the_shard(): void {
+		$this->init_temp_project();
 		$this->write_features();
 
 		$result = $this->run_shard( '1/3', [ 'features/a.feature' ] );
 
 		$this->assertStringNotContainsString( 'Running shard', $result['output'] );
+	}
+
+	public function test_small_suite_auto_skips_docker_and_falls_back_to_host_parallel(): void {
+		$this->init_temp_project( true );
+		$this->write_small_suite();
+		$bin_dir = $this->write_fake_docker();
+
+		$result = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir
+		);
+
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+		$this->assertStringContainsString( 'is below the Docker threshold (1200). Running the scenarios without Docker.', $result['output'] );
+		$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
+		$this->assertStringContainsString( 'Running 4 scenarios in 2 parallel workers.', $result['output'] );
+		$this->assertStringNotContainsString( 'in Docker containers', $result['output'] );
+	}
+
+	public function test_large_suite_auto_keeps_docker_enabled(): void {
+		$this->init_temp_project( true );
+		$this->write_large_suite();
+		$bin_dir = $this->write_fake_docker();
+
+		$result = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir
+		);
+
+		$this->assertStringNotContainsString( 'is below the Docker threshold', $result['output'] );
+		$this->assertStringContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
+	}
+
+	public function test_small_suite_docker_force_never_skips(): void {
+		$this->init_temp_project( true );
+		$this->write_small_suite();
+		$bin_dir = $this->write_fake_docker();
+
+		$result = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => '1',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir
+		);
+
+		$this->assertSame( 1, $result['exit_code'], $result['output'] );
+		$this->assertStringNotContainsString( 'is below the Docker threshold', $result['output'] );
+		$this->assertStringContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
+		$this->assertStringContainsString( 'Error: The containers could not be prepared.', $result['output'] );
+	}
+
+	public function test_min_cost_env_override_and_zero_disables_threshold(): void {
+		$this->init_temp_project( true );
+		$this->write_small_suite(); // Total cost is 4 (4 scenarios x 1 step).
+		$bin_dir = $this->write_fake_docker();
+
+		// 0 disables the threshold.
+		$disabled = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'          => 'auto',
+				'WP_CLI_TEST_DOCKER_MIN_COST' => '0',
+				'WP_CLI_TEST_PARALLEL'        => '2',
+				'WP_CLI_TEST_DBTYPE'          => 'sqlite',
+			],
+			$bin_dir
+		);
+		$this->assertStringNotContainsString( 'is below the Docker threshold', $disabled['output'] );
+		$this->assertStringContainsString( 'FAKE_DOCKER_BUILD', $disabled['output'] );
+
+		// Threshold below suite cost keeps Docker.
+		$below = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'          => 'auto',
+				'WP_CLI_TEST_DOCKER_MIN_COST' => '4',
+				'WP_CLI_TEST_PARALLEL'        => '2',
+				'WP_CLI_TEST_DBTYPE'          => 'sqlite',
+			],
+			$bin_dir
+		);
+		$this->assertStringNotContainsString( 'is below the Docker threshold', $below['output'] );
+		$this->assertStringContainsString( 'FAKE_DOCKER_BUILD', $below['output'] );
+
+		// Threshold above suite cost skips Docker.
+		$above = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'          => 'auto',
+				'WP_CLI_TEST_DOCKER_MIN_COST' => '5',
+				'WP_CLI_TEST_PARALLEL'        => '2',
+				'WP_CLI_TEST_DBTYPE'          => 'sqlite',
+			],
+			$bin_dir
+		);
+		$this->assertSame( 0, $above['exit_code'], $above['output'] );
+		$this->assertStringContainsString( 'Suite cost (4) is below the Docker threshold (5). Running the scenarios without Docker.', $above['output'] );
+		$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $above['output'] );
+		$this->assertStringContainsString( 'Running 4 scenarios in 2 parallel workers.', $above['output'] );
+	}
+
+	public function test_invalid_min_cost_warns_and_uses_default(): void {
+		$this->init_temp_project( true );
+		$this->write_small_suite();
+		$bin_dir = $this->write_fake_docker();
+
+		$result = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'          => 'auto',
+				'WP_CLI_TEST_DOCKER_MIN_COST' => 'not-a-number',
+				'WP_CLI_TEST_PARALLEL'        => '2',
+				'WP_CLI_TEST_DBTYPE'          => 'sqlite',
+			],
+			$bin_dir
+		);
+
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+		$this->assertStringContainsString( 'Warning: WP_CLI_TEST_DOCKER_MIN_COST is not a non-negative integer, using the default (1200).', $result['output'] );
+		$this->assertSame( 1, substr_count( $result['output'], 'WP_CLI_TEST_DOCKER_MIN_COST is not a non-negative integer' ), $result['output'] );
+		$this->assertStringContainsString( 'Suite cost (4) is below the Docker threshold (1200). Running the scenarios without Docker.', $result['output'] );
+		$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
+	}
+
+	public function test_small_suite_mysql_falls_back_to_host_parallel_when_worker_db_permitted(): void {
+		$this->init_temp_project( true );
+		$this->write_small_suite();
+		$bin_dir = $this->write_fake_docker();
+		$this->write_fake_mysql( $bin_dir, true );
+
+		$result = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_DBTYPE'   => 'mysql',
+			],
+			$bin_dir
+		);
+
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+		$this->assertStringContainsString( 'Suite cost (4) is below the Docker threshold (1200). Running the scenarios without Docker.', $result['output'] );
+		$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
+		$this->assertStringNotContainsString( 'cannot create the databases of parallel workers', $result['output'] );
+		$this->assertStringContainsString( 'Running 4 scenarios in 2 parallel workers.', $result['output'] );
+		$this->assertStringNotContainsString( 'in Docker containers', $result['output'] );
+	}
+
+	public function test_small_suite_mysql_falls_back_to_serial_when_worker_db_denied(): void {
+		$this->init_temp_project( true );
+		$this->write_small_suite();
+		$bin_dir = $this->write_fake_docker();
+		$this->write_fake_mysql( $bin_dir, false );
+
+		$result = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_DBTYPE'   => 'mysql',
+			],
+			$bin_dir
+		);
+
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+		$this->assertStringContainsString( 'Suite cost (4) is below the Docker threshold (1200). Running the scenarios without Docker.', $result['output'] );
+		$this->assertStringContainsString( 'The test user cannot create the databases of parallel workers, running the scenarios one after the other.', $result['output'] );
+		$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
+		$this->assertStringNotContainsString( 'Running 4 scenarios in ', $result['output'] );
+		$this->assertStringContainsString( '4 scenarios (4 passed)', $result['output'] );
+	}
+
+	public function test_small_shard_auto_skips_docker_without_duplicate_shard_banner(): void {
+		$this->init_temp_project( true );
+		$this->write_small_suite();
+		$bin_dir = $this->write_fake_docker();
+
+		$result = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_SHARD'    => '1/2',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir
+		);
+
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+		$this->assertStringContainsString( 'Suite cost (2) is below the Docker threshold (1200). Running the scenarios without Docker.', $result['output'] );
+		$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
+		$this->assertSame( 1, substr_count( $result['output'], 'Running shard 1 of 2, with 2 of 4 scenarios.' ), $result['output'] );
+		$this->assertStringContainsString( 'Running 2 scenarios in 2 parallel workers.', $result['output'] );
+	}
+
+	public function test_small_rerun_auto_skips_docker_and_runs_failed_scenarios(): void {
+		$this->init_temp_project( true );
+		$this->write_small_suite();
+		$bin_dir = $this->write_fake_docker();
+
+		$failures_file = $this->child_tmp_dir . '/wp-cli-test-parallel-failures.scenarios';
+		file_put_contents( $failures_file, "features/small.feature:3\n" );
+
+		$result = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir,
+			[ '--rerun' ]
+		);
+
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+		$this->assertStringContainsString( 'Suite cost (1) is below the Docker threshold (1200). Running the scenarios without Docker.', $result['output'] );
+		$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
+		$this->assertStringContainsString( '1 scenario (1 passed)', $result['output'] );
+	}
+
+	/**
+	 * Initialize a temporary project directory for subprocess runner tests.
+	 *
+	 * @param bool $with_feature_context Whether to configure FeatureContext in behat.yml so --strict --dry-run exits 0.
+	 */
+	private function init_temp_project( $with_feature_context = false ): void {
+		if ( DIRECTORY_SEPARATOR === '\\' ) {
+			$this->markTestSkipped( 'The runner does not split the scenarios on Windows.' );
+		}
+
+		$raw_temp_dir = Utils\get_temp_dir() . uniqid( 'wp-cli-test-behat-parallel-', true );
+		mkdir( $raw_temp_dir . '/features', 0777, true );
+		mkdir( $raw_temp_dir . '/tmp', 0777, true );
+
+		$real_temp_dir = realpath( $raw_temp_dir );
+		$this->assertIsString( $real_temp_dir );
+		$this->temp_dir = $real_temp_dir;
+
+		$real_child_tmp = realpath( $this->temp_dir . '/tmp' );
+		$this->assertIsString( $real_child_tmp );
+		$this->child_tmp_dir = $real_child_tmp;
+
+		$contexts = "      contexts: []\n";
+		if ( $with_feature_context ) {
+			mkdir( $this->temp_dir . '/features/bootstrap', 0777, true );
+			$context_code = PHP_VERSION_ID >= 80000
+				? "<?php\nuse Behat\\Behat\\Context\\Context;\nuse Behat\\Step\\Given;\nclass DryRunContext implements Context {\n\t#[Given('/^.*\$/')]\n\tpublic function any_step() {}\n}\n"
+				: "<?php\nuse Behat\\Behat\\Context\\Context;\nclass DryRunContext implements Context {\n\t/**\n\t * @Given /^.*\$/\n\t */\n\tpublic function any_step() {}\n}\n";
+			file_put_contents( $this->temp_dir . '/features/bootstrap/DryRunContext.php', $context_code );
+			$contexts = "      contexts:\n        - DryRunContext\n";
+		}
+		file_put_contents( $this->temp_dir . '/behat.yml', "default:\n  suites:\n    default:\n{$contexts}" );
+
+		// The runner loads the Gherkin parser and Behat from the project it runs in.
+		$vendor = dirname( dirname( __DIR__ ) ) . '/vendor';
+		if ( ! @symlink( $vendor, $this->temp_dir . '/vendor' ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Skipped below.
+			$this->markTestSkipped( 'The vendor directory cannot be linked into the temporary project.' );
+		}
+	}
+
+	/**
+	 * Save and update an environment variable for the current process.
+	 *
+	 * @param string       $name
+	 * @param string|false $value False to unset.
+	 */
+	private function set_env( $name, $value ): void {
+		if ( ! array_key_exists( $name, $this->saved_env ) ) {
+			$this->saved_env[ $name ] = getenv( $name );
+		}
+
+		if ( false === $value ) {
+			putenv( $name );
+		} else {
+			putenv( "{$name}={$value}" );
+		}
+	}
+
+	/**
+	 * Write a small suite (4 scenarios, total cost 4) with valid FeatureContext steps.
+	 */
+	private function write_small_suite(): void {
+		$this->write_feature(
+			'small.feature',
+			[
+				'One'   => [ 'Given an empty directory' ],
+				'Two'   => [ 'Given an empty directory' ],
+				'Three' => [ 'Given an empty directory' ],
+				'Four'  => [ 'Given an empty directory' ],
+			]
+		);
+	}
+
+	/**
+	 * Write a large suite whose total cost exceeds WP_CLI_TESTS_DOCKER_MIN_COST (1200).
+	 */
+	private function write_large_suite(): void {
+		$scenarios = [];
+		// Each scenario has 1 step + 10 (WP install) + 40 (with Composer) = cost 51; 25 scenarios = cost 1275.
+		for ( $i = 1; $i <= 25; $i++ ) {
+			$scenarios[ "Install {$i}" ] = [ 'Given a WP install with Composer' ];
+		}
+		$this->write_feature( 'large.feature', $scenarios );
+	}
+
+	/**
+	 * Create a fake docker executable that answers `docker info` and signals when `docker build` is reached.
+	 *
+	 * @return string Path to the bin directory holding the stub.
+	 */
+	private function write_fake_docker(): string {
+		$bin_dir = $this->temp_dir . '/bin';
+		if ( ! is_dir( $bin_dir ) ) {
+			mkdir( $bin_dir, 0777, true );
+		}
+
+		$script = "#!/bin/sh\n"
+			. "if [ \"\$1\" = \"info\" ]; then\n"
+			. "  exit 0\n"
+			. "fi\n"
+			. "if [ \"\$1\" = \"build\" ]; then\n"
+			. "  echo \"FAKE_DOCKER_BUILD\" >&2\n"
+			. "  exit 1\n"
+			. "fi\n"
+			. "echo \"FAKE_DOCKER_OTHER: \$*\" >&2\n"
+			. "exit 1\n";
+
+		file_put_contents( $bin_dir . '/docker', $script );
+		chmod( $bin_dir . '/docker', 0755 );
+
+		return $bin_dir;
+	}
+
+	/**
+	 * Create a fake mysql executable controlling whether worker DB creation (`_1`) is permitted.
+	 *
+	 * @param string $bin_dir         Path to the bin directory holding stubs.
+	 * @param bool   $allow_worker_db Whether `CREATE DATABASE ... wp_cli_test_1` should succeed.
+	 */
+	private function write_fake_mysql( $bin_dir, $allow_worker_db ): void {
+		$worker_exit = $allow_worker_db ? '0' : '1';
+		$script      = "#!/bin/sh\n"
+			. "case \"\$*\" in\n"
+			. "  *\"SELECT VERSION()\"*)\n"
+			. "    echo \"8.0.40\"\n"
+			. "    exit 0\n"
+			. "    ;;\n"
+			. "  *\"_1\"*)\n"
+			. "    exit {$worker_exit}\n"
+			. "    ;;\n"
+			. "  *\"CREATE DATABASE\"*)\n"
+			. "    exit 0\n"
+			. "    ;;\n"
+			. "  *\"--version\"*)\n"
+			. "    echo \"mysql Ver 8.0.40\"\n"
+			. "    exit 0\n"
+			. "    ;;\n"
+			. "esac\n"
+			. "exit 0\n";
+
+		file_put_contents( $bin_dir . '/mysql', $script );
+		chmod( $bin_dir . '/mysql', 0755 );
 	}
 
 	/**
@@ -191,6 +675,75 @@ class TestBehatParallel extends TestCase {
 	}
 
 	/**
+	 * Build an isolated environment for child runner processes.
+	 *
+	 * @param array<string, string> $overrides
+	 * @param string|null           $prepend_path Optional directory to prepend to PATH.
+	 * @return array<string, string>
+	 */
+	private function child_env( array $overrides = [], $prepend_path = null ): array {
+		$env = getenv();
+		unset(
+			$env['WP_CLI_TEST_COVERAGE'],
+			$env['WP_CLI_TEST_XDEBUG'],
+			$env['WP_CLI_TEST_DOCKER'],
+			$env['WP_CLI_TEST_DOCKER_MIN_COST'],
+			$env['WP_CLI_TEST_DOCKER_PHP'],
+			$env['WP_CLI_TEST_DOCKER_DB'],
+			$env['WP_CLI_TEST_PARALLEL'],
+			$env['WP_CLI_TEST_SHARD'],
+			$env['WP_CLI_TEST_DBTYPE'],
+			$env['WP_CLI_TEST_REQUESTED_WP_VERSION'],
+			$env['BEHAT_PARAMS'],
+			$env['GITHUB_STEP_SUMMARY']
+		);
+
+		$env['TMPDIR']                = (string) $this->child_tmp_dir;
+		$env['TEMP']                  = (string) $this->child_tmp_dir;
+		$env['TMP']                   = (string) $this->child_tmp_dir;
+		$env['BEHAT_FEATURES_FOLDER'] = 'features';
+		$env['WP_VERSION']            = '6.8.1';
+
+		if ( null !== $prepend_path ) {
+			$path        = isset( $env['PATH'] ) ? $env['PATH'] : '';
+			$env['PATH'] = $prepend_path . PATH_SEPARATOR . $path;
+		}
+
+		return array_merge( $env, $overrides );
+	}
+
+	/**
+	 * Run bin/run-behat-tests in the temporary project using the no-op DryRunContext.
+	 *
+	 * @param array<string, string> $env_overrides
+	 * @param string|null           $prepend_path
+	 * @param string[]              $extra_args
+	 * @return array{output: string, exit_code: int}
+	 */
+	private function run_behat_runner( array $env_overrides, $prepend_path = null, array $extra_args = [] ): array {
+		$script  = dirname( dirname( __DIR__ ) ) . '/bin/run-behat-tests';
+		$command = array_merge( [ $script, '--format=progress' ], $extra_args );
+		$env     = $this->child_env( $env_overrides, $prepend_path );
+
+		$process = proc_open(
+			implode( ' ', array_map( 'escapeshellarg', $command ) ) . ' 2>&1',
+			[ 1 => [ 'pipe', 'w' ] ],
+			$pipes,
+			$this->temp_dir,
+			$env
+		);
+		$this->assertIsResource( $process );
+
+		$output = (string) stream_get_contents( $pipes[1] );
+		fclose( $pipes[1] );
+
+		return [
+			'output'    => $output,
+			'exit_code' => proc_close( $process ),
+		];
+	}
+
+	/**
 	 * Run the runner with a single worker, as run-behat-tests does for a shard.
 	 *
 	 * @param string   $shard     Value of WP_CLI_TEST_SHARD.
@@ -201,15 +754,12 @@ class TestBehatParallel extends TestCase {
 		$script  = dirname( dirname( __DIR__ ) ) . '/utils/behat-parallel.php';
 		$command = array_merge( [ PHP_BINARY, $script, '1', '--dry-run', '--format=progress', '--' ], $user_args );
 
-		$env = array_merge(
-			getenv(),
+		$env = $this->child_env(
 			[
-				'WP_CLI_TEST_SHARD'     => $shard,
-				'WP_CLI_TEST_DOCKER'    => '0',
-				'BEHAT_FEATURES_FOLDER' => 'features',
+				'WP_CLI_TEST_SHARD'  => $shard,
+				'WP_CLI_TEST_DOCKER' => '0',
 			]
 		);
-		unset( $env['WP_CLI_TEST_COVERAGE'], $env['BEHAT_PARAMS'] );
 
 		// As run-behat-tests does for a Behat that does not read behat.yml.
 		$converter = proc_open(
@@ -262,7 +812,7 @@ class TestBehatParallel extends TestCase {
 	 * Directory the runner keeps its state in, which depends on the project directory.
 	 */
 	private function get_base_dir(): string {
-		return sys_get_temp_dir() . '/wp-cli-test-parallel-' . substr( md5( (string) realpath( $this->temp_dir ) ), 0, 8 );
+		return $this->child_tmp_dir . '/wp-cli-test-parallel-' . substr( md5( (string) $this->temp_dir ), 0, 8 );
 	}
 
 	private function remove_dir( string $dir ): void {

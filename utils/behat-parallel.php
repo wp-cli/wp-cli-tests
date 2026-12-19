@@ -38,6 +38,15 @@ const WP_CLI_TESTS_SHARED_RESOURCES = '#localhost:\d+|127\.0\.0\.1:\d+|built-in 
 const WP_CLI_TESTS_DOCKER_SOCKET_DIR = '/run/wp-cli-tests-mysqld';
 
 /**
+ * Minimum expected suite cost for WP_CLI_TEST_DOCKER=auto to start Docker containers.
+ *
+ * Below this threshold, container image and database startup overhead outweighs what
+ * container-isolated workers save over running directly on the host. Override with
+ * WP_CLI_TEST_DOCKER_MIN_COST (set to 0 to disable the threshold).
+ */
+const WP_CLI_TESTS_DOCKER_MIN_COST = 1200;
+
+/**
  * Get the file that holds the scenarios which failed in the last parallel run.
  *
  * @return string
@@ -60,6 +69,83 @@ function wp_cli_tests_docker_mode() {
 	}
 
 	return in_array( $value, [ '1', 'yes', 'true', 'on' ], true ) ? 'force' : '';
+}
+
+/**
+ * Get the minimum expected suite cost for WP_CLI_TEST_DOCKER=auto to use Docker containers.
+ *
+ * @return int Non-negative cost threshold; 0 disables the threshold.
+ */
+function wp_cli_tests_docker_min_cost() {
+	$value = getenv( 'WP_CLI_TEST_DOCKER_MIN_COST' );
+
+	if ( false === $value || '' === trim( $value ) ) {
+		return WP_CLI_TESTS_DOCKER_MIN_COST;
+	}
+
+	$trimmed = trim( $value );
+	if ( ! preg_match( '/^\d+$/', $trimmed ) ) {
+		fwrite(
+			STDERR,
+			sprintf(
+				"Warning: WP_CLI_TEST_DOCKER_MIN_COST is not a non-negative integer, using the default (%d).\n",
+				WP_CLI_TESTS_DOCKER_MIN_COST
+			)
+		);
+		return WP_CLI_TESTS_DOCKER_MIN_COST;
+	}
+
+	return (int) $trimmed;
+}
+
+/**
+ * Compute the total expected cost of a list of scenarios.
+ *
+ * @param array<array{path: string, cost: int, shared: bool}> $scenarios
+ * @return int
+ */
+function wp_cli_tests_scenarios_cost( array $scenarios ) {
+	$cost = 0;
+	foreach ( $scenarios as $scenario ) {
+		$cost += $scenario['cost'];
+	}
+	return $cost;
+}
+
+/**
+ * Determine whether a WP_CLI_TEST_DOCKER=auto run should skip Docker because the suite is too small.
+ *
+ * Explicit Docker runs (WP_CLI_TEST_DOCKER=1/yes/true/on), runs targeting another PHP version via
+ * WP_CLI_TEST_DOCKER_PHP, runs requesting a specific database image via WP_CLI_TEST_DOCKER_DB,
+ * and runs with WP_CLI_TEST_DOCKER_MIN_COST=0 never skip Docker for suite size.
+ *
+ * @param array<array{path: string, cost: int, shared: bool}> $scenarios
+ * @param int|null                                            $min_cost  Optional threshold; defaults to wp_cli_tests_docker_min_cost().
+ * @return bool
+ */
+function wp_cli_tests_docker_should_skip_for_cost( array $scenarios, $min_cost = null ) {
+	if ( 'auto' !== wp_cli_tests_docker_mode() ) {
+		return false;
+	}
+
+	$threshold = null === $min_cost ? wp_cli_tests_docker_min_cost() : (int) $min_cost;
+	if ( $threshold <= 0 ) {
+		return false;
+	}
+
+	// Keep Docker when the caller explicitly requested a different PHP version or database image.
+	$host_php      = PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION;
+	$requested_php = getenv( 'WP_CLI_TEST_DOCKER_PHP' );
+	if ( is_string( $requested_php ) && '' !== $requested_php && preg_match( '/^\d+\.\d+$/', $requested_php ) && $requested_php !== $host_php ) {
+		return false;
+	}
+
+	$docker_db = getenv( 'WP_CLI_TEST_DOCKER_DB' );
+	if ( is_string( $docker_db ) && '' !== $docker_db ) {
+		return false;
+	}
+
+	return wp_cli_tests_scenarios_cost( $scenarios ) < $threshold;
 }
 
 /**
@@ -92,7 +178,9 @@ function wp_cli_tests_restart_without_docker( array $user_args, $rerun_paths ) {
 	}
 
 	$wp_version = getenv( 'WP_CLI_TEST_REQUESTED_WP_VERSION' );
-	putenv( false === $wp_version || '' === $wp_version ? 'WP_VERSION' : "WP_VERSION={$wp_version}" );
+	if ( false !== $wp_version ) {
+		putenv( '' === $wp_version ? 'WP_VERSION' : "WP_VERSION={$wp_version}" );
+	}
 	putenv( 'WP_CLI_TEST_DOCKER=0' );
 	passthru( escapeshellarg( dirname( __DIR__ ) . '/bin/run-behat-tests' ) . ' ' . implode( ' ', array_map( 'escapeshellarg', $user_args ) ), $exit_code );
 	exit( $exit_code );
@@ -670,313 +758,353 @@ function wp_cli_tests_docker_worker_command( $name, $php_image, $db_image, array
 	return $command . ' ' . escapeshellarg( $php_image ) . ' sh -c ' . escapeshellarg( $inner );
 }
 
-$args = array_slice( $argv, 1 );
+/**
+ * Run the parallel Behat runner from CLI arguments.
+ *
+ * @param array<string> $argv Command-line arguments including script name.
+ */
+function wp_cli_tests_parallel_main( array $argv ) {
+	$args = array_slice( $argv, 1 );
 
-$workers = (int) array_shift( $args );
+	$workers = (int) array_shift( $args );
 
-$separator  = array_search( '--', $args, true );
-$behat_args = false === $separator ? $args : array_slice( $args, 0, $separator );
-$user_args  = false === $separator ? [] : array_slice( $args, $separator + 1 );
-$all_args   = array_merge( $behat_args, $user_args );
+	$separator  = array_search( '--', $args, true );
+	$behat_args = false === $separator ? $args : array_slice( $args, 0, $separator );
+	$user_args  = false === $separator ? [] : array_slice( $args, $separator + 1 );
+	$all_args   = array_merge( $behat_args, $user_args );
 
-// Run every worker in its own throwaway containers, see run-behat-tests.
-$docker = '' !== wp_cli_tests_docker_mode();
-if ( $docker && DIRECTORY_SEPARATOR === '\\' ) {
-	wp_cli_tests_without_docker( 'The scenarios cannot run in Docker containers on Windows.' );
-	$docker = false;
-}
-$rerun_paths = null;
-
-// A rerun after a parallel run covers exactly the scenarios that failed in it.
-$rerun = array_search( '--rerun', $user_args, true );
-if ( false !== $rerun && file_exists( wp_cli_tests_failures_file() ) && $docker ) {
-	unset( $user_args[ $rerun ] );
-	$user_args   = array_values( $user_args );
-	$rerun_paths = array_filter( explode( "\n", (string) file_get_contents( wp_cli_tests_failures_file() ) ) );
-	unlink( wp_cli_tests_failures_file() );
-} elseif ( false !== $rerun && file_exists( wp_cli_tests_failures_file() ) ) {
-	unset( $user_args[ $rerun ] );
-	$failures = wp_cli_tests_failures_file();
-	$copy     = $failures . '.' . getmypid() . '.scenarios';
-	rename( $failures, $copy );
-	register_shutdown_function( 'unlink', $copy );
-	$command = escapeshellarg( PHP_BINARY ) . ' vendor/bin/behat ' . implode( ' ', array_map( 'escapeshellarg', array_merge( $behat_args, array_values( $user_args ), [ $copy ] ) ) );
-	passthru( $command, $exit_code );
-	exit( $exit_code );
-}
-
-// Paths, name filters and reruns select their own scenarios, so run them as they are.
-// Options that take a value as the next argument have to be told apart from paths.
-$selects_scenarios = false;
-$takes_value       = false;
-foreach ( $user_args as $arg ) {
-	if ( $takes_value ) {
-		$takes_value = false;
-		continue;
+	// Run every worker in its own throwaway containers, see run-behat-tests.
+	$docker = '' !== wp_cli_tests_docker_mode();
+	if ( $docker && DIRECTORY_SEPARATOR === '\\' ) {
+		wp_cli_tests_without_docker( 'The scenarios cannot run in Docker containers on Windows.' );
+		$docker = false;
 	}
-	if ( in_array( $arg, [ '--format', '-f', '--out', '-o', '--format-settings', '--tags', '--role', '--suite', '-s', '--profile', '-p', '--config', '-c', '--lang' ], true ) ) {
-		$takes_value = true;
-	} elseif ( '' === $arg || '-' !== $arg[0] || in_array( $arg, [ '--rerun', '--rerun-only' ], true ) || 0 === strpos( $arg, '--name' ) || '-n' === $arg ) {
-		$selects_scenarios = true;
+	$rerun_paths = null;
+
+	// A rerun after a parallel run covers exactly the scenarios that failed in it.
+	$rerun = array_search( '--rerun', $user_args, true );
+	if ( false !== $rerun && file_exists( wp_cli_tests_failures_file() ) && $docker ) {
+		unset( $user_args[ $rerun ] );
+		$user_args   = array_values( $user_args );
+		$rerun_paths = array_filter( explode( "\n", (string) file_get_contents( wp_cli_tests_failures_file() ) ) );
+		unlink( wp_cli_tests_failures_file() );
+	} elseif ( false !== $rerun && file_exists( wp_cli_tests_failures_file() ) ) {
+		unset( $user_args[ $rerun ] );
+		$failures = wp_cli_tests_failures_file();
+		$copy     = $failures . '.' . getmypid() . '.scenarios';
+		rename( $failures, $copy );
+		register_shutdown_function( 'unlink', $copy );
+		$command = escapeshellarg( PHP_BINARY ) . ' vendor/bin/behat ' . implode( ' ', array_map( 'escapeshellarg', array_merge( $behat_args, array_values( $user_args ), [ $copy ] ) ) );
+		passthru( $command, $exit_code );
+		exit( $exit_code );
 	}
-}
 
-$shard = $selects_scenarios || null !== $rerun_paths ? null : wp_cli_tests_shard();
-
-if ( ( $workers < 2 && ! $docker && null === $shard ) || DIRECTORY_SEPARATOR === '\\' || ( $selects_scenarios && null === $rerun_paths && ! $docker ) ) {
-	wp_cli_tests_run_behat_and_exit( $all_args );
-}
-
-$php_image = null;
-$db_image  = null;
-$vendor    = null;
-if ( $docker ) {
-	$php_version = wp_cli_tests_docker_php_version();
-	$php_image   = wp_cli_tests_docker_php_image( $php_version );
-	$db_image    = 'sqlite' === getenv( 'WP_CLI_TEST_DBTYPE' ) ? null : wp_cli_tests_docker_db_image();
-
-	if ( null !== $php_image && PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION !== $php_version ) {
-		$vendor = wp_cli_tests_docker_vendor( $php_image, $php_version );
-		if ( null === $vendor ) {
-			$php_image = null;
+	// Paths, name filters and reruns select their own scenarios, so run them as they are.
+	// Options that take a value as the next argument have to be told apart from paths.
+	$selects_scenarios = false;
+	$takes_value       = false;
+	foreach ( $user_args as $arg ) {
+		if ( $takes_value ) {
+			$takes_value = false;
+			continue;
+		}
+		if ( in_array( $arg, [ '--format', '-f', '--out', '-o', '--format-settings', '--tags', '--role', '--suite', '-s', '--profile', '-p', '--config', '-c', '--lang' ], true ) ) {
+			$takes_value = true;
+		} elseif ( '' === $arg || '-' !== $arg[0] || in_array( $arg, [ '--rerun', '--rerun-only' ], true ) || 0 === strpos( $arg, '--name' ) || '-n' === $arg ) {
+			$selects_scenarios = true;
 		}
 	}
 
-	if ( null === $php_image ) {
-		wp_cli_tests_without_docker( 'The containers could not be prepared.' );
-		wp_cli_tests_restart_without_docker( $user_args, $rerun_paths );
-	} elseif ( null === $db_image && 'sqlite' !== getenv( 'WP_CLI_TEST_DBTYPE' ) ) {
-		wp_cli_tests_without_docker( 'The type and version of the database server could not be identified, set WP_CLI_TEST_DOCKER_DB to its Docker image.' );
-		wp_cli_tests_restart_without_docker( $user_args, $rerun_paths );
-	}
-}
+	$shard = $selects_scenarios || null !== $rerun_paths ? null : wp_cli_tests_shard();
 
-if ( $docker ) {
-	wp_cli_tests_docker_remove_abandoned();
-
-	// Ending the run through exit() on Ctrl+C or a termination signal removes its containers.
-	if ( function_exists( 'pcntl_async_signals' ) ) {
-		pcntl_async_signals( true );
-		$exit_codes = [
-			SIGINT  => 130,
-			SIGTERM => 143,
-			SIGHUP  => 129,
-		];
-		foreach ( $exit_codes as $signal => $code ) {
-			pcntl_signal(
-				$signal,
-				static function () use ( $code ) {
-					exit( $code );
-				}
-			);
-		}
-	}
-}
-
-// Kept between runs, so that the workers' caches stay warm and failed scenarios can be inspected.
-$base_dir = sys_get_temp_dir() . '/wp-cli-test-parallel-' . substr( md5( (string) getcwd() ), 0, 8 );
-
-// Scenarios selected through the arguments run in a single container, which selects them itself.
-if ( $docker && $selects_scenarios && null === $rerun_paths ) {
-	if ( ! is_dir( $base_dir ) ) {
-		mkdir( $base_dir, 0777, true );
-	}
-	$name = 'wp-cli-tests-' . substr( md5( $base_dir ), 0, 8 ) . '-0';
-	register_shutdown_function(
-		static function () use ( $name ) {
-			exec( 'docker rm -f ' . escapeshellarg( $name ) . ' ' . escapeshellarg( "{$name}-db" ) . ' > /dev/null 2>&1' );
-		}
-	);
-	// Waiting in PHP rather than in passthru() lets the signal handlers run.
-	$proc = proc_open( wp_cli_tests_docker_worker_command( $name, (string) $php_image, $db_image, wp_cli_tests_docker_mounts( $base_dir, $vendor ), $user_args, null ), [ STDIN, STDOUT, STDERR ], $pipes );
-	if ( ! is_resource( $proc ) ) {
-		exit( 1 );
-	}
-	do {
-		usleep( 200000 );
-		$status = proc_get_status( $proc );
-	} while ( $status['running'] );
-	exit( $status['exitcode'] );
-}
-
-require getcwd() . '/vendor/autoload.php';
-
-$tags = '';
-foreach ( $behat_args as $arg ) {
-	if ( 0 === strpos( $arg, '--tags=' ) ) {
-		$tags = substr( $arg, strlen( '--tags=' ) );
-	}
-}
-
-// Containers check for PHP extensions and versions themselves, as theirs can differ from the host's.
-if ( $docker ) {
-	$tags = (string) preg_replace( '/(^|&&)~@(require-extension-[A-Za-z0-9_]+|(require|less-than)-php-[0-9.]+)/', '', $tags );
-	$tags = trim( $tags, '&' );
-}
-
-$features_folder = getenv( 'BEHAT_FEATURES_FOLDER' ) ?: 'features';
-
-if ( null !== $rerun_paths ) {
-	$scenarios = array_map(
-		static function ( $path ) {
-			return [
-				'path'   => $path,
-				'cost'   => 1,
-				'shared' => false,
-			];
-		},
-		$rerun_paths
-	);
-	$workers   = 1;
-} else {
-	$scenarios = wp_cli_tests_collect_scenarios( $features_folder, $tags );
-}
-
-if ( null !== $shard ) {
-	$all_scenarios = count( $scenarios );
-	$scenarios     = wp_cli_tests_pick_shard( $scenarios, $shard[0], $shard[1] );
-	printf( "Running shard %d of %d, with %d of %d scenarios.\n", $shard[0], $shard[1], count( $scenarios ), $all_scenarios );
-}
-
-$workers = min( max( 1, $workers ), max( 1, count( $scenarios ) ) );
-
-if ( $workers < 2 && ! $docker ) {
-	if ( null === $shard ) {
+	if ( ( $workers < 2 && ! $docker && null === $shard ) || DIRECTORY_SEPARATOR === '\\' || ( $selects_scenarios && null === $rerun_paths && ! $docker ) ) {
 		wp_cli_tests_run_behat_and_exit( $all_args );
 	}
 
+	// Collect scenarios and check the Docker cost threshold before building images or starting
+	// containers, so small suites skip Docker without paying container setup overhead.
+	$scenarios     = [];
+	$all_scenarios = 0;
+	if ( ! ( $docker && $selects_scenarios && null === $rerun_paths ) ) {
+		require_once getcwd() . '/vendor/autoload.php';
+
+		$tags = '';
+		foreach ( $behat_args as $arg ) {
+			if ( 0 === strpos( $arg, '--tags=' ) ) {
+				$tags = substr( $arg, strlen( '--tags=' ) );
+			}
+		}
+
+		// Containers check for PHP extensions and versions themselves, as theirs can differ from the host's.
+		if ( $docker ) {
+			$tags = (string) preg_replace( '/(^|&&)~@(require-extension-[A-Za-z0-9_]+|(require|less-than)-php-[0-9.]+)/', '', $tags );
+			$tags = trim( $tags, '&' );
+		}
+
+		$features_folder = getenv( 'BEHAT_FEATURES_FOLDER' ) ?: 'features';
+
+		if ( null !== $rerun_paths ) {
+			$cost_by_path = [];
+			if ( $docker && 'auto' === wp_cli_tests_docker_mode() ) {
+				foreach ( wp_cli_tests_collect_scenarios( $features_folder, $tags ) as $collected ) {
+					$cost_by_path[ $collected['path'] ] = $collected['cost'];
+				}
+			}
+			$scenarios = array_map(
+				static function ( $path ) use ( $cost_by_path ) {
+					return [
+						'path'   => $path,
+						'cost'   => isset( $cost_by_path[ $path ] ) ? $cost_by_path[ $path ] : 1,
+						'shared' => false,
+					];
+				},
+				$rerun_paths
+			);
+			$workers   = 1;
+		} else {
+			$scenarios = wp_cli_tests_collect_scenarios( $features_folder, $tags );
+		}
+
+		if ( null !== $shard ) {
+			$all_scenarios = count( $scenarios );
+			$scenarios     = wp_cli_tests_pick_shard( $scenarios, $shard[0], $shard[1] );
+		}
+
+		if ( $docker && 'auto' === wp_cli_tests_docker_mode() ) {
+			$min_cost = wp_cli_tests_docker_min_cost();
+			if ( wp_cli_tests_docker_should_skip_for_cost( $scenarios, $min_cost ) ) {
+				wp_cli_tests_without_docker(
+					sprintf(
+						'Suite cost (%d) is below the Docker threshold (%d).',
+						wp_cli_tests_scenarios_cost( $scenarios ),
+						$min_cost
+					)
+				);
+				wp_cli_tests_restart_without_docker( $user_args, $rerun_paths );
+			}
+		}
+	}
+
+	$php_image = null;
+	$db_image  = null;
+	$vendor    = null;
+	if ( $docker ) {
+		$php_version = wp_cli_tests_docker_php_version();
+		$php_image   = wp_cli_tests_docker_php_image( $php_version );
+		$db_image    = 'sqlite' === getenv( 'WP_CLI_TEST_DBTYPE' ) ? null : wp_cli_tests_docker_db_image();
+
+		if ( null !== $php_image && PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION !== $php_version ) {
+			$vendor = wp_cli_tests_docker_vendor( $php_image, $php_version );
+			if ( null === $vendor ) {
+				$php_image = null;
+			}
+		}
+
+		if ( null === $php_image ) {
+			wp_cli_tests_without_docker( 'The containers could not be prepared.' );
+			wp_cli_tests_restart_without_docker( $user_args, $rerun_paths );
+		} elseif ( null === $db_image && 'sqlite' !== getenv( 'WP_CLI_TEST_DBTYPE' ) ) {
+			wp_cli_tests_without_docker( 'The type and version of the database server could not be identified, set WP_CLI_TEST_DOCKER_DB to its Docker image.' );
+			wp_cli_tests_restart_without_docker( $user_args, $rerun_paths );
+		}
+	}
+
+	if ( $docker ) {
+		wp_cli_tests_docker_remove_abandoned();
+
+		// Ending the run through exit() on Ctrl+C or a termination signal removes its containers.
+		if ( function_exists( 'pcntl_async_signals' ) ) {
+			pcntl_async_signals( true );
+			$exit_codes = [
+				SIGINT  => 130,
+				SIGTERM => 143,
+				SIGHUP  => 129,
+			];
+			foreach ( $exit_codes as $signal => $code ) {
+				pcntl_signal(
+					$signal,
+					static function () use ( $code ) {
+						exit( $code );
+					}
+				);
+			}
+		}
+	}
+
+	// Kept between runs, so that the workers' caches stay warm and failed scenarios can be inspected.
+	$base_dir = sys_get_temp_dir() . '/wp-cli-test-parallel-' . substr( md5( (string) getcwd() ), 0, 8 );
+
+	// Scenarios selected through the arguments run in a single container, which selects them itself.
+	if ( $docker && $selects_scenarios && null === $rerun_paths ) {
+		if ( ! is_dir( $base_dir ) ) {
+			mkdir( $base_dir, 0777, true );
+		}
+		$name = 'wp-cli-tests-' . substr( md5( $base_dir ), 0, 8 ) . '-0';
+		register_shutdown_function(
+			static function () use ( $name ) {
+				exec( 'docker rm -f ' . escapeshellarg( $name ) . ' ' . escapeshellarg( "{$name}-db" ) . ' > /dev/null 2>&1' );
+			}
+		);
+		// Waiting in PHP rather than in passthru() lets the signal handlers run.
+		$proc = proc_open( wp_cli_tests_docker_worker_command( $name, (string) $php_image, $db_image, wp_cli_tests_docker_mounts( $base_dir, $vendor ), $user_args, null ), [ STDIN, STDOUT, STDERR ], $pipes );
+		if ( ! is_resource( $proc ) ) {
+			exit( 1 );
+		}
+		do {
+			usleep( 200000 );
+			$status = proc_get_status( $proc );
+		} while ( $status['running'] );
+		exit( $status['exitcode'] );
+	}
+
+	if ( null !== $shard ) {
+		printf( "Running shard %d of %d, with %d of %d scenarios.\n", $shard[0], $shard[1], count( $scenarios ), $all_scenarios );
+	}
+
+	$workers = min( max( 1, $workers ), max( 1, count( $scenarios ) ) );
+
+	if ( $workers < 2 && ! $docker ) {
+		if ( null === $shard ) {
+			wp_cli_tests_run_behat_and_exit( $all_args );
+		}
+
+		if ( ! is_dir( $base_dir ) ) {
+			mkdir( $base_dir, 0777, true );
+		}
+		$list = "{$base_dir}/shard.scenarios";
+		file_put_contents( $list, implode( "\n", array_column( $scenarios, 'path' ) ) . "\n" );
+		if ( count( $scenarios ) > 0 ) {
+			wp_cli_tests_run_behat_and_exit( array_merge( $all_args, [ $list ] ) );
+		}
+		exit( 0 );
+	}
+
+	// Containers do not share ports or temporary directories, so any of them can run any scenario.
+	if ( $docker ) {
+		foreach ( $scenarios as $key => $scenario ) {
+			$scenarios[ $key ]['shared'] = false;
+		}
+	}
+
+	$shards  = wp_cli_tests_distribute( $scenarios, $workers );
+	$db_name = getenv( 'WP_CLI_TEST_DBNAME' ) ?: 'wp_cli_test';
+
 	if ( ! is_dir( $base_dir ) ) {
 		mkdir( $base_dir, 0777, true );
 	}
-	$list = "{$base_dir}/shard.scenarios";
-	file_put_contents( $list, implode( "\n", array_column( $scenarios, 'path' ) ) . "\n" );
-	if ( count( $scenarios ) > 0 ) {
-		wp_cli_tests_run_behat_and_exit( array_merge( $all_args, [ $list ] ) );
+
+	printf( "Running %d scenarios in %d parallel workers%s.\n", count( $scenarios ), $workers, $docker ? ' in Docker containers' : '' );
+
+	$containers = [];
+	if ( $docker ) {
+		$mounts = wp_cli_tests_docker_mounts( $base_dir, $vendor );
+		register_shutdown_function(
+			static function () use ( &$containers ) {
+				foreach ( $containers as $container ) {
+					exec( 'docker rm -f ' . escapeshellarg( $container ) . ' > /dev/null 2>&1' );
+				}
+			}
+		);
 	}
-	exit( 0 );
-}
 
-// Containers do not share ports or temporary directories, so any of them can run any scenario.
-if ( $docker ) {
-	foreach ( $scenarios as $key => $scenario ) {
-		$scenarios[ $key ]['shared'] = false;
-	}
-}
+	$procs = [];
+	foreach ( $shards as $index => $paths ) {
+		$list = "{$base_dir}/worker-{$index}.scenarios";
+		file_put_contents( $list, implode( "\n", $paths ) . "\n" );
 
-$shards  = wp_cli_tests_distribute( $scenarios, $workers );
-$db_name = getenv( 'WP_CLI_TEST_DBNAME' ) ?: 'wp_cli_test';
+		$env = getenv();
 
-if ( ! is_dir( $base_dir ) ) {
-	mkdir( $base_dir, 0777, true );
-}
+		// Every worker merges the code coverage of its own scenarios into a report of its own.
+		$env['WP_CLI_TEST_COVERAGE_ID'] = ( null !== $shard ? "shard-{$shard[0]}-" : '' ) . "worker-{$index}";
 
-printf( "Running %d scenarios in %d parallel workers%s.\n", count( $scenarios ), $workers, $docker ? ' in Docker containers' : '' );
-
-$containers = [];
-if ( $docker ) {
-	$mounts = wp_cli_tests_docker_mounts( $base_dir, $vendor );
-	register_shutdown_function(
-		static function () use ( &$containers ) {
-			foreach ( $containers as $container ) {
-				exec( 'docker rm -f ' . escapeshellarg( $container ) . ' > /dev/null 2>&1' );
+		if ( $index > 0 ) {
+			$env['TMPDIR']             = "{$base_dir}/worker-{$index}";
+			$env['WP_CLI_TEST_DBNAME'] = "{$db_name}_{$index}";
+			if ( ! is_dir( $env['TMPDIR'] ) ) {
+				mkdir( $env['TMPDIR'] );
 			}
 		}
-	);
-}
 
-$procs = [];
-foreach ( $shards as $index => $paths ) {
-	$list = "{$base_dir}/worker-{$index}.scenarios";
-	file_put_contents( $list, implode( "\n", $paths ) . "\n" );
+		$output  = "{$base_dir}/worker-{$index}.log";
+		$command = escapeshellarg( PHP_BINARY ) . ' vendor/bin/behat ' . implode( ' ', array_map( 'escapeshellarg', array_merge( $all_args, [ $list ] ) ) );
 
-	$env = getenv();
+		if ( $docker ) {
+			$name         = 'wp-cli-tests-' . substr( md5( $base_dir ), 0, 8 ) . "-{$index}";
+			$containers[] = $name;
+			$containers[] = "{$name}-db";
+			$env          = getenv();
+			$command      = wp_cli_tests_docker_worker_command( $name, (string) $php_image, $db_image, $mounts, array_values( $user_args ), $list );
+		}
 
-	// Every worker merges the code coverage of its own scenarios into a report of its own.
-	$env['WP_CLI_TEST_COVERAGE_ID'] = ( null !== $shard ? "shard-{$shard[0]}-" : '' ) . "worker-{$index}";
+		$procs[ $index ] = [
+			'proc'   => proc_open(
+				$command,
+				[
+					0 => [ 'file', '/dev/null', 'r' ],
+					1 => [ 'file', $output, 'w' ],
+					2 => [ 'file', $output, 'a' ],
+				],
+				$pipes,
+				null,
+				$env
+			),
+			'output' => $output,
+			'start'  => microtime( true ),
+		];
+	}
 
-	if ( $index > 0 ) {
-		$env['TMPDIR']             = "{$base_dir}/worker-{$index}";
-		$env['WP_CLI_TEST_DBNAME'] = "{$db_name}_{$index}";
-		if ( ! is_dir( $env['TMPDIR'] ) ) {
-			mkdir( $env['TMPDIR'] );
+	$exit_code = 0;
+	$failed    = [];
+	$pending   = $procs;
+
+	while ( $pending ) {
+		foreach ( $pending as $index => $worker ) {
+			$status = proc_get_status( $worker['proc'] );
+
+			if ( $status['running'] ) {
+				continue;
+			}
+
+			unset( $pending[ $index ] );
+			proc_close( $worker['proc'] );
+
+			$code      = $status['exitcode'];
+			$exit_code = max( $exit_code, $code );
+			$output    = (string) file_get_contents( $worker['output'] );
+
+			printf( "\n--- Worker %d (%d scenarios, %.1fs, exit code %d)\n\n%s\n", $index, count( $shards[ $index ] ), microtime( true ) - $worker['start'], $code, rtrim( $output ) );
+
+			// Behat numbers the failed scenarios and examples, followed by their path and line.
+			// Older versions list them below a "Failed scenarios" heading instead.
+			$paths = [];
+			if ( preg_match_all( '/^\d+ [^#\n]*#\s*(\S+:\d+)\s*$/m', $output, $matches ) ) {
+				$paths = $matches[1];
+			} elseif ( preg_match( '/--- Failed scenarios:\s*\n((?:[ \t]+\S+:\d+.*\n?)+)/', $output, $matches ) ) {
+				$paths = preg_replace( '/^\s*(\S+:\d+).*$/', '$1', preg_split( '/\n/', trim( $matches[1] ) ) );
+			}
+
+			if ( $paths ) {
+				$failed = array_merge( $failed, $paths );
+			} elseif ( 0 !== $code ) {
+				// Without a list of failures, rerun everything this worker ran.
+				$failed = array_merge( $failed, $shards[ $index ] );
+			}
+		}
+
+		if ( $pending ) {
+			usleep( 200000 );
 		}
 	}
 
-	$output  = "{$base_dir}/worker-{$index}.log";
-	$command = escapeshellarg( PHP_BINARY ) . ' vendor/bin/behat ' . implode( ' ', array_map( 'escapeshellarg', array_merge( $all_args, [ $list ] ) ) );
-
-	if ( $docker ) {
-		$name         = 'wp-cli-tests-' . substr( md5( $base_dir ), 0, 8 ) . "-{$index}";
-		$containers[] = $name;
-		$containers[] = "{$name}-db";
-		$env          = getenv();
-		$command      = wp_cli_tests_docker_worker_command( $name, (string) $php_image, $db_image, $mounts, array_values( $user_args ), $list );
+	if ( $failed ) {
+		file_put_contents( wp_cli_tests_failures_file(), implode( "\n", array_unique( $failed ) ) . "\n" );
+	} elseif ( file_exists( wp_cli_tests_failures_file() ) ) {
+		unlink( wp_cli_tests_failures_file() );
 	}
 
-	$procs[ $index ] = [
-		'proc'   => proc_open(
-			$command,
-			[
-				0 => [ 'file', '/dev/null', 'r' ],
-				1 => [ 'file', $output, 'w' ],
-				2 => [ 'file', $output, 'a' ],
-			],
-			$pipes,
-			null,
-			$env
-		),
-		'output' => $output,
-		'start'  => microtime( true ),
-	];
+	exit( $exit_code );
 }
 
-$exit_code = 0;
-$failed    = [];
-$pending   = $procs;
-
-while ( $pending ) {
-	foreach ( $pending as $index => $worker ) {
-		$status = proc_get_status( $worker['proc'] );
-
-		if ( $status['running'] ) {
-			continue;
-		}
-
-		unset( $pending[ $index ] );
-		proc_close( $worker['proc'] );
-
-		$code      = $status['exitcode'];
-		$exit_code = max( $exit_code, $code );
-		$output    = (string) file_get_contents( $worker['output'] );
-
-		printf( "\n--- Worker %d (%d scenarios, %.1fs, exit code %d)\n\n%s\n", $index, count( $shards[ $index ] ), microtime( true ) - $worker['start'], $code, rtrim( $output ) );
-
-		// Behat numbers the failed scenarios and examples, followed by their path and line.
-		// Older versions list them below a "Failed scenarios" heading instead.
-		$paths = [];
-		if ( preg_match_all( '/^\d+ [^#\n]*#\s*(\S+:\d+)\s*$/m', $output, $matches ) ) {
-			$paths = $matches[1];
-		} elseif ( preg_match( '/--- Failed scenarios:\s*\n((?:[ \t]+\S+:\d+.*\n?)+)/', $output, $matches ) ) {
-			$paths = preg_replace( '/^\s*(\S+:\d+).*$/', '$1', preg_split( '/\n/', trim( $matches[1] ) ) );
-		}
-
-		if ( $paths ) {
-			$failed = array_merge( $failed, $paths );
-		} elseif ( 0 !== $code ) {
-			// Without a list of failures, rerun everything this worker ran.
-			$failed = array_merge( $failed, $shards[ $index ] );
-		}
-	}
-
-	if ( $pending ) {
-		usleep( 200000 );
-	}
+if ( isset( $argv[0] ) && false !== realpath( $argv[0] ) && realpath( $argv[0] ) === realpath( __FILE__ ) ) {
+	wp_cli_tests_parallel_main( $argv );
 }
-
-if ( $failed ) {
-	file_put_contents( wp_cli_tests_failures_file(), implode( "\n", array_unique( $failed ) ) . "\n" );
-} elseif ( file_exists( wp_cli_tests_failures_file() ) ) {
-	unlink( wp_cli_tests_failures_file() );
-}
-
-exit( $exit_code );
