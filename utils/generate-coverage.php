@@ -25,11 +25,128 @@ $name      = "{$feature} - {$scenario} - {$step_line}";
  * Do not run coverage if they are empty, which means we are running some command
  * during test preparation, e.g. the `wp core download` in `FeatureContext::prepare()`.
  */
-if ( empty( $feature ) | empty( $scenario ) ) {
+if ( empty( $feature ) || empty( $scenario ) ) {
 	return;
 }
 
 $project_dir = (string) getenv( 'TEST_RUN_DIR' );
+
+/*
+ * Fast path for PCOV: avoid loading phpunit/php-code-coverage, scanning the project tree,
+ * and running PHPReport::process() on every `wp` invocation. Instead, collect raw line hits
+ * directly from PCOV and append a compact JSON line to a per-worker `raw.jsonl` file, which
+ * FeatureContext::merge_coverage_reports() aggregates in memory once at the end of the worker.
+ */
+$pcov_active = extension_loaded( 'pcov' )
+	&& filter_var( ini_get( 'pcov.enabled' ), FILTER_VALIDATE_BOOLEAN )
+	&& function_exists( 'pcov\start' )
+	&& function_exists( 'pcov\stop' )
+	&& function_exists( 'pcov\waiting' )
+	&& function_exists( 'pcov\collect' )
+	&& function_exists( 'pcov\clear' )
+	&& defined( 'pcov\inclusive' );
+
+$raw_mode = getenv( 'WP_CLI_TEST_COVERAGE_RAW' );
+$use_raw  = false;
+
+if ( $pcov_active && '0' !== $raw_mode ) {
+	if ( '1' === $raw_mode ) {
+		$use_raw = true;
+	} else {
+		if ( ! class_exists( 'SebastianBergmann\CodeCoverage\Filter' ) ) {
+			if ( ! file_exists( $project_dir . '/vendor/autoload.php' ) ) {
+				die( 'Could not load dependencies for generating code coverage' );
+			}
+			require "{$project_dir}/vendor/autoload.php";
+		}
+
+		$use_raw = (
+			class_exists( 'SebastianBergmann\CodeCoverage\Data\RawCodeCoverageData' )
+			&& method_exists( 'SebastianBergmann\CodeCoverage\Data\RawCodeCoverageData', 'fromXdebugWithoutPathCoverage' )
+		) || (
+			class_exists( 'SebastianBergmann\CodeCoverage\RawCodeCoverageData' )
+			&& method_exists( 'SebastianBergmann\CodeCoverage\RawCodeCoverageData', 'fromXdebugWithoutPathCoverage' )
+		);
+	}
+}
+
+if ( $use_raw ) {
+	\pcov\start();
+
+	register_shutdown_function(
+		static function () use ( $project_dir ) {
+			\pcov\stop();
+
+			$waiting = \pcov\waiting();
+			$matched = [];
+
+			if ( is_array( $waiting ) && ! empty( $waiting ) ) {
+				$project_root = realpath( $project_dir );
+				if ( false === $project_root ) {
+					$project_root = $project_dir;
+				}
+				$project_root = rtrim( str_replace( '\\', '/', $project_root ), '/' );
+				$root_prefix  = $project_root . '/';
+				$root_len     = strlen( $root_prefix );
+
+				$dir_prefixes = [];
+				foreach ( [ 'php', 'src' ] as $sub_dir ) {
+					$resolved = realpath( $project_dir . '/' . $sub_dir );
+					if ( false !== $resolved && is_dir( $resolved ) ) {
+						$dir_prefixes[] = rtrim( str_replace( '\\', '/', $resolved ), '/' ) . '/';
+					}
+				}
+
+				foreach ( $waiting as $file ) {
+					if ( ! is_string( $file ) ) {
+						continue;
+					}
+
+					$normalized = str_replace( '\\', '/', $file );
+
+					if ( '.php' === substr( $normalized, -4 ) ) {
+						foreach ( $dir_prefixes as $prefix ) {
+							if ( 0 === strncmp( $normalized, $prefix, strlen( $prefix ) ) ) {
+								$matched[] = $file;
+								continue 2;
+							}
+						}
+					}
+
+					if ( 0 === strncmp( $normalized, $root_prefix, $root_len ) ) {
+						$relative = substr( $normalized, $root_len );
+						if ( false === strpos( $relative, '/' ) && false !== strpos( $relative, '-command.php' ) ) {
+							$matched[] = $file;
+						}
+					}
+				}
+			}
+
+			$collected = ! empty( $matched ) ? \pcov\collect( \pcov\inclusive, $matched ) : [];
+			\pcov\clear();
+
+			// Parallel workers each collect into a directory of their own, see FeatureContext::merge_coverage_reports().
+			$coverage_id  = preg_replace( '/[^A-Za-z0-9_-]+/', '-', (string) getenv( 'WP_CLI_TEST_COVERAGE_ID' ) );
+			$coverage_dir = '' !== $coverage_id ? "$project_dir/build/logs/behat-$coverage_id" : "$project_dir/build/logs";
+			$raw_file     = "$coverage_dir/raw.jsonl";
+
+			if ( empty( $collected ) && file_exists( $raw_file ) ) {
+				return;
+			}
+
+			if ( ! is_dir( $coverage_dir ) && ! @mkdir( $coverage_dir, 0777, true ) && ! is_dir( $coverage_dir ) ) {
+				return;
+			}
+
+			$encoded = json_encode( empty( $collected ) ? new stdClass() : $collected, JSON_UNESCAPED_SLASHES );
+			if ( false !== $encoded ) {
+				file_put_contents( $raw_file, $encoded . "\n", FILE_APPEND | LOCK_EX );
+			}
+		}
+	);
+
+	return;
+}
 
 if ( ! class_exists( 'SebastianBergmann\CodeCoverage\Filter' ) ) {
 	if ( ! file_exists( $project_dir . '/vendor/autoload.php' ) ) {
