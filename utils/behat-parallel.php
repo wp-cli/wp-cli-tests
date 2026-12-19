@@ -655,51 +655,29 @@ function wp_cli_tests_extract_tag_expressions( array $behat_args, array $user_ar
 }
 
 /**
- * Check whether the installed Behat supports `--allow-no-tests`.
- *
- * Inspects ExerciseController.php in the active vendor directory (including inside
- * a Docker worker container that may run a different Behat version than the host),
- * falling back to `vendor/bin/behat --help` when needed.
- *
- * @param string|null $vendor_dir Optional path to the vendor directory.
- * @return bool
- */
-function wp_cli_tests_behat_supports_allow_no_tests( $vendor_dir = null ) {
-	$base       = null !== $vendor_dir ? rtrim( $vendor_dir, '/\\' ) : getcwd() . '/vendor';
-	$controller = $base . '/behat/behat/src/Behat/Testwork/Tester/Cli/ExerciseController.php';
-
-	if ( is_file( $controller ) ) {
-		return false !== strpos( (string) file_get_contents( $controller ), '--allow-no-tests' );
-	}
-
-	if ( is_file( $base . '/bin/behat' ) ) {
-		$output = [];
-		exec( escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( $base . '/bin/behat' ) . ' --help 2>&1', $output );
-		return false !== strpos( implode( "\n", $output ), '--allow-no-tests' );
-	}
-
-	return false;
-}
-
-/**
  * Determine whether Behat exited non-zero solely because every scenario in a chunk was excluded
  * by an active filter (such as container-side PHP tags in Docker mode, --tag-expression, --role,
  * or suite-configured filters in behat.yml).
  *
- * Matches only the untranslated WrongPathsException message so localized runs (e.g. `--lang=fr`)
- * are handled accurately on older Behat versions that lack `--allow-no-tests`.
+ * Matches only the untranslated WrongPathsException message (normalizing console line wrapping)
+ * so localized runs (e.g. `--lang=fr`) and `--strict` mode are handled accurately across Behat
+ * versions without using `--allow-no-tests` (which suppresses the exception while still exiting 1
+ * under `--strict`).
  *
  * @param string      $output        Combined STDOUT/STDERR of a single Behat chunk invocation.
  * @param string|null $scenario_file Optional scenario list file path passed to Behat.
  * @return bool
  */
 function wp_cli_tests_is_filtered_empty_chunk( $output, $scenario_file = null ) {
-	if ( false === strpos( $output, 'No specifications found at path(s) `' ) ) {
+	$normalized = (string) preg_replace( '/\s+/', ' ', $output );
+	if ( false === strpos( $normalized, 'No specifications found at path(s) `' ) ) {
 		return false;
 	}
 
 	if ( null !== $scenario_file && '' !== $scenario_file ) {
-		return false !== strpos( $output, '`' . $scenario_file . '`' );
+		$compact      = (string) preg_replace( '/\s+/', '', $output );
+		$compact_file = (string) preg_replace( '/\s+/', '', $scenario_file );
+		return false !== strpos( $compact, '`' . $compact_file . '`' );
 	}
 
 	return true;
@@ -841,13 +819,6 @@ function wp_cli_tests_run_worker( $config_file, $worker_index ) {
 	$command_prefix     = isset( $config['command_prefix'] ) && is_array( $config['command_prefix'] ) ? $config['command_prefix'] : [];
 	$coverage_prefix    = isset( $config['coverage_prefix'] ) ? (string) $config['coverage_prefix'] : '';
 	$allow_empty_chunks = ! empty( $config['allow_empty_chunks'] );
-
-	if ( ! empty( $config['append_allow_no_tests'] )
-		&& ! in_array( '--allow-no-tests', $command_prefix, true )
-		&& wp_cli_tests_behat_supports_allow_no_tests()
-	) {
-		$command_prefix[] = '--allow-no-tests';
-	}
 
 	$state_file        = "{$run_dir}/worker-{$worker_index}.state.json";
 	$chunk_output_file = "{$run_dir}/worker-{$worker_index}-chunk.out";
@@ -1582,6 +1553,33 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 	}
 
 	if ( 0 === count( $scenarios ) ) {
+		// When discovery finds nothing without an active shard, defer to Behat itself so
+		// nested feature directories or custom behat.yml suite paths are never silently skipped.
+		if ( null === $shard && null === $rerun_paths ) {
+			if ( ! $docker ) {
+				wp_cli_tests_run_behat_and_exit( $all_args );
+			}
+
+			if ( ! is_dir( $base_dir ) ) {
+				mkdir( $base_dir, 0777, true );
+			}
+			$name = 'wp-cli-tests-' . substr( md5( $base_dir ), 0, 8 ) . '-0';
+			register_shutdown_function(
+				static function () use ( $name ) {
+					exec( 'docker rm -f ' . escapeshellarg( $name ) . ' ' . escapeshellarg( "{$name}-db" ) . ' > /dev/null 2>&1' );
+				}
+			);
+			$proc = proc_open( wp_cli_tests_docker_worker_command( $name, (string) $php_image, $db_image, wp_cli_tests_docker_mounts( $base_dir, $vendor ), $user_args, null ), [ STDIN, STDOUT, STDERR ], $pipes );
+			if ( ! is_resource( $proc ) ) {
+				exit( 1 );
+			}
+			do {
+				usleep( 200000 );
+				$status = proc_get_status( $proc );
+			} while ( $status['running'] );
+			exit( $status['exitcode'] < 0 ? 1 : $status['exitcode'] );
+		}
+
 		if ( file_exists( wp_cli_tests_failures_file() ) ) {
 			unlink( wp_cli_tests_failures_file() );
 		}
@@ -1705,27 +1703,19 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 		? array_merge( [ "{$bin}/run-behat-tests" ], array_values( $user_args ) )
 		: array_merge( [ PHP_BINARY, 'vendor/bin/behat' ], $all_args );
 
-	if ( ! $docker
-		&& ! in_array( '--allow-no-tests', $command_prefix, true )
-		&& wp_cli_tests_behat_supports_allow_no_tests()
-	) {
-		$command_prefix[] = '--allow-no-tests';
-	}
-
 	$queue_config_file = "{$run_dir}/queue-config.json";
 	wp_cli_tests_write_file_or_exit(
 		$queue_config_file,
 		(string) json_encode(
 			[
-				'base_dir'              => $base_dir,
-				'run_dir'               => $run_dir,
-				'cursor_file'           => $cursor_file,
-				'chunks'                => $chunk_files,
-				'shared_file'           => $shared_file,
-				'command_prefix'        => $command_prefix,
-				'coverage_prefix'       => null !== $shard ? "shard-{$shard[0]}-" : '',
-				'allow_empty_chunks'    => true,
-				'append_allow_no_tests' => $docker,
+				'base_dir'           => $base_dir,
+				'run_dir'            => $run_dir,
+				'cursor_file'        => $cursor_file,
+				'chunks'             => $chunk_files,
+				'shared_file'        => $shared_file,
+				'command_prefix'     => $command_prefix,
+				'coverage_prefix'    => null !== $shard ? "shard-{$shard[0]}-" : '',
+				'allow_empty_chunks' => true,
 			]
 		)
 	);
