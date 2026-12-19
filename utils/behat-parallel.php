@@ -187,16 +187,57 @@ function wp_cli_tests_behat_command( array $args ) {
 }
 
 /**
+ * Prepare a command string for proc_open().
+ *
+ * On Windows with PHP < 8.0, proc_open() passes string commands to `cmd.exe /c`
+ * without `/s`, which strips the first and last double quote when multiple
+ * quoted arguments are present. Wrapping the command in an extra pair of double
+ * quotes ensures `cmd.exe` strips only the outer wrapper. PHP 8.0+ uses
+ * `cmd.exe /s /c "..."` automatically.
+ *
+ * @param string      $command     Shell command string.
+ * @param bool|null   $is_windows  Optional. Override Windows detection for testing.
+ * @param string|null $php_version Optional. Override PHP version for testing.
+ * @return string
+ */
+function wp_cli_tests_proc_open_command( $command, $is_windows = null, $php_version = null ) {
+	if ( null === $is_windows ) {
+		$is_windows = 'Windows' === PHP_OS_FAMILY;
+	}
+
+	if ( null === $php_version ) {
+		$php_version = PHP_VERSION;
+	}
+
+	if ( $is_windows && version_compare( $php_version, '8.0', '<' ) ) {
+		return '"' . $command . '"';
+	}
+
+	return $command;
+}
+
+/**
+ * Normalize a worker exit code so a signaled or otherwise abnormally terminated
+ * worker (which PHP reports as -1) still causes the parallel runner to fail.
+ *
+ * @param int $code Exit code from proc_get_status().
+ * @return int Non-negative exit code.
+ */
+function wp_cli_tests_normalize_exit_code( $code ) {
+	return $code < 0 ? 1 : $code;
+}
+
+/**
  * Run Behat in the current process' environment and exit with its exit code.
  *
- * Uses proc_open() rather than passthru() because on Windows PHP runs
- * passthru() through `cmd /c` without `/s`, which strips the first and last
- * quote when both PHP_BINARY and the trailing argument are quoted.
+ * Uses proc_open() with wp_cli_tests_proc_open_command() rather than passthru()
+ * so Windows `cmd.exe /c` does not strip the quotes around PHP_BINARY and the
+ * trailing argument on either PHP 7.x or PHP 8.x.
  *
  * @param array<string> $args
  */
 function wp_cli_tests_run_behat_and_exit( array $args ) {
-	$proc = proc_open( wp_cli_tests_behat_command( $args ), [ STDIN, STDOUT, STDERR ], $pipes );
+	$proc = proc_open( wp_cli_tests_proc_open_command( wp_cli_tests_behat_command( $args ) ), [ STDIN, STDOUT, STDERR ], $pipes );
 	if ( ! is_resource( $proc ) ) {
 		exit( 1 );
 	}
@@ -870,7 +911,8 @@ if ( $docker ) {
 }
 
 // Kept between runs, so that the workers' caches stay warm and failed scenarios can be inspected.
-$base_dir = rtrim( sys_get_temp_dir(), '/\\' ) . DIRECTORY_SEPARATOR . 'wp-cli-test-parallel-' . substr( md5( (string) getcwd() ), 0, 8 );
+$cwd      = (string) ( realpath( (string) getcwd() ) ?: getcwd() );
+$base_dir = rtrim( sys_get_temp_dir(), '/\\' ) . DIRECTORY_SEPARATOR . 'wp-cli-test-parallel-' . substr( md5( $cwd ), 0, 8 );
 
 // Scenarios selected through the arguments run in a single container, which selects them itself.
 if ( $docker && $selects_scenarios && null === $rerun_paths ) {
@@ -1011,7 +1053,7 @@ foreach ( $shards as $index => $paths ) {
 	}
 
 	$proc = proc_open(
-		$command,
+		wp_cli_tests_proc_open_command( $command ),
 		[
 			0 => [ 'file', $null_device, 'r' ],
 			1 => [ 'file', $output, 'a' ],
@@ -1050,7 +1092,7 @@ while ( $pending ) {
 		proc_close( $worker['proc'] );
 
 		$code      = $status['exitcode'];
-		$exit_code = max( $exit_code, $code );
+		$exit_code = max( $exit_code, wp_cli_tests_normalize_exit_code( $code ) );
 		$output    = (string) file_get_contents( $worker['output'] );
 
 		printf( "\n--- Worker %d (%d scenarios, %.1fs, exit code %d)\n\n%s\n", $index, count( $shards[ $index ] ), microtime( true ) - $worker['start'], $code, rtrim( $output ) );

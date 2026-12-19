@@ -18,6 +18,14 @@ class TestBehatParallel extends TestCase {
 	 */
 	private $temp_dir;
 
+	/**
+	 * Isolated temporary root passed to the child runner so it never touches the
+	 * host's shared parallel failures file.
+	 *
+	 * @var string|null
+	 */
+	private $runner_tmp_dir;
+
 	public static function set_up_before_class(): void {
 		parent::set_up_before_class();
 
@@ -38,9 +46,9 @@ class TestBehatParallel extends TestCase {
 				unlink( $vendor_link );
 			}
 		}
-		$this->remove_dir( $this->get_base_dir() );
 		$this->remove_dir( $this->temp_dir );
-		$this->temp_dir = null;
+		$this->temp_dir       = null;
+		$this->runner_tmp_dir = null;
 
 		parent::tear_down();
 	}
@@ -94,15 +102,39 @@ class TestBehatParallel extends TestCase {
 		$this->assertTrue( wp_cli_tests_should_run_directly( 4, false, null, true, null ) );
 	}
 
+	public function test_proc_open_command_wraps_only_on_windows_php_below_8(): void {
+		$win_cmd  = '"C:\\php\\php.exe" vendor/bin/behat "--strict"';
+		$unix_cmd = "'/usr/bin/php' vendor/bin/behat '--strict'";
+
+		$this->assertSame( '"' . $win_cmd . '"', wp_cli_tests_proc_open_command( $win_cmd, true, '7.2.24' ) );
+		$this->assertSame( '"' . $win_cmd . '"', wp_cli_tests_proc_open_command( $win_cmd, true, '7.4.33' ) );
+		$this->assertSame( $win_cmd, wp_cli_tests_proc_open_command( $win_cmd, true, '8.0.0' ) );
+		$this->assertSame( $win_cmd, wp_cli_tests_proc_open_command( $win_cmd, true, '8.5.0' ) );
+		$this->assertSame( $unix_cmd, wp_cli_tests_proc_open_command( $unix_cmd, false, '7.4.33' ) );
+		$this->assertSame( $unix_cmd, wp_cli_tests_proc_open_command( $unix_cmd, false, '8.5.0' ) );
+	}
+
+	public function test_normalize_exit_code_treats_negative_as_failure(): void {
+		$this->assertSame( 0, wp_cli_tests_normalize_exit_code( 0 ) );
+		$this->assertSame( 1, wp_cli_tests_normalize_exit_code( 1 ) );
+		$this->assertSame( 2, wp_cli_tests_normalize_exit_code( 2 ) );
+		$this->assertSame( 1, wp_cli_tests_normalize_exit_code( -1 ) );
+		$this->assertSame( 1, wp_cli_tests_normalize_exit_code( -9 ) );
+	}
+
 	public function test_parallel_workers_run_every_scenario_once(): void {
 		$this->set_up_temp_project();
 		$expected = $this->write_features();
+
+		$fixture_failures = $this->runner_tmp_dir . DIRECTORY_SEPARATOR . 'wp-cli-test-parallel-failures.scenarios';
+		file_put_contents( $fixture_failures, "features/a.feature:3\n" );
 
 		$result = $this->run_runner( 2 );
 		$this->assertSame( 0, $result['exit_code'], $result['output'] );
 		$this->assertStringContainsString( sprintf( 'Running %d scenarios in 2 parallel workers.', count( $expected ) ), $result['output'] );
 		$this->assertStringContainsString( '--- Worker 0', $result['output'] );
 		$this->assertStringContainsString( '--- Worker 1', $result['output'] );
+		$this->assertFileDoesNotExist( $fixture_failures );
 
 		$worker0 = $this->get_scenario_list( 'worker-0.scenarios' );
 		$worker1 = $this->get_scenario_list( 'worker-1.scenarios' );
@@ -275,12 +307,18 @@ class TestBehatParallel extends TestCase {
 	 * Create a temporary project directory with a linked vendor directory.
 	 */
 	private function set_up_temp_project(): void {
-		$this->temp_dir = Utils\get_temp_dir() . uniqid( 'wp-cli-test-behat-parallel-', true );
-		mkdir( $this->temp_dir . '/features', 0777, true );
-		file_put_contents( $this->temp_dir . '/behat.yml', "default:\n  suites:\n    default:\n      contexts: []\n" );
+		$temp_dir = Utils\get_temp_dir() . uniqid( 'wp-cli-test-behat-parallel-', true );
+		mkdir( $temp_dir . DIRECTORY_SEPARATOR . 'features', 0777, true );
+		// Canonicalize immediately so Windows 8.3 short names (e.g. RUNNER~1) and
+		// macOS /var symlinks match getcwd() inside the child runner.
+		$this->temp_dir       = (string) realpath( $temp_dir );
+		$this->runner_tmp_dir = $this->temp_dir . DIRECTORY_SEPARATOR . 'tmp';
+		mkdir( $this->runner_tmp_dir, 0777, true );
+
+		file_put_contents( $this->temp_dir . DIRECTORY_SEPARATOR . 'behat.yml', "default:\n  suites:\n    default:\n      contexts: []\n" );
 
 		// The runner loads the Gherkin parser and Behat from the project it runs in.
-		$vendor = dirname( dirname( __DIR__ ) ) . '/vendor';
+		$vendor = dirname( dirname( __DIR__ ) ) . DIRECTORY_SEPARATOR . 'vendor';
 		if ( ! @symlink( $vendor, $this->temp_dir . DIRECTORY_SEPARATOR . 'vendor' ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Skipped below.
 			$this->markTestSkipped( 'The vendor directory cannot be linked into the temporary project.' );
 		}
@@ -306,23 +344,46 @@ class TestBehatParallel extends TestCase {
 	 * @return array{output: string, exit_code: int}
 	 */
 	private function run_runner( int $workers, array $user_args = [], array $extra_env = [] ): array {
-		$script  = dirname( dirname( __DIR__ ) ) . '/utils/behat-parallel.php';
+		$script  = dirname( dirname( __DIR__ ) ) . DIRECTORY_SEPARATOR . 'utils' . DIRECTORY_SEPARATOR . 'behat-parallel.php';
 		$command = array_merge( [ PHP_BINARY, $script, (string) $workers, '--dry-run', '--format=progress', '--' ], $user_args );
 
+		$env = getenv();
+		if ( DIRECTORY_SEPARATOR === '\\' ) {
+			$override_keys = [
+				'TMPDIR',
+				'TEMP',
+				'TMP',
+				'WP_CLI_TEST_SHARD',
+				'WP_CLI_TEST_DOCKER',
+				'BEHAT_FEATURES_FOLDER',
+				'WP_CLI_TEST_COVERAGE',
+				'BEHAT_PARAMS',
+			];
+			foreach ( array_keys( $env ) as $key ) {
+				if ( in_array( strtoupper( (string) $key ), $override_keys, true ) ) {
+					unset( $env[ $key ] );
+				}
+			}
+		} else {
+			unset( $env['WP_CLI_TEST_COVERAGE'], $env['BEHAT_PARAMS'] );
+		}
+
 		$env = array_merge(
-			getenv(),
+			$env,
 			[
+				'TMPDIR'                => (string) $this->runner_tmp_dir,
+				'TEMP'                  => (string) $this->runner_tmp_dir,
+				'TMP'                   => (string) $this->runner_tmp_dir,
 				'WP_CLI_TEST_SHARD'     => '',
 				'WP_CLI_TEST_DOCKER'    => '0',
 				'BEHAT_FEATURES_FOLDER' => 'features',
 			],
 			$extra_env
 		);
-		unset( $env['WP_CLI_TEST_COVERAGE'], $env['BEHAT_PARAMS'] );
 
 		// As run-behat-tests does for a Behat that does not read behat.yml.
 		$converter = proc_open(
-			escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( dirname( dirname( __DIR__ ) ) . '/utils/behat-config.php' ),
+			wp_cli_tests_proc_open_command( escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( dirname( dirname( __DIR__ ) ) . DIRECTORY_SEPARATOR . 'utils' . DIRECTORY_SEPARATOR . 'behat-config.php' ) ),
 			[ 1 => [ 'pipe', 'w' ] ],
 			$converter_pipes,
 			$this->temp_dir,
@@ -338,7 +399,7 @@ class TestBehatParallel extends TestCase {
 		}
 
 		$process = proc_open(
-			implode( ' ', array_map( 'escapeshellarg', $command ) ) . ' 2>&1',
+			wp_cli_tests_proc_open_command( implode( ' ', array_map( 'escapeshellarg', $command ) ) . ' 2>&1' ),
 			[ 1 => [ 'pipe', 'w' ] ],
 			$pipes,
 			$this->temp_dir,
@@ -381,7 +442,7 @@ class TestBehatParallel extends TestCase {
 	 * Directory the runner keeps its state in, which depends on the project directory.
 	 */
 	private function get_base_dir(): string {
-		return rtrim( sys_get_temp_dir(), '/\\' ) . DIRECTORY_SEPARATOR . 'wp-cli-test-parallel-' . substr( md5( (string) realpath( $this->temp_dir ) ), 0, 8 );
+		return rtrim( (string) $this->runner_tmp_dir, '/\\' ) . DIRECTORY_SEPARATOR . 'wp-cli-test-parallel-' . substr( md5( (string) $this->temp_dir ), 0, 8 );
 	}
 
 	private function remove_dir( string $dir ): void {
