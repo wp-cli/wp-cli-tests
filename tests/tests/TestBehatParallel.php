@@ -387,7 +387,8 @@ PHP;
 		$section_count = count( $sections );
 		for ( $i = 1; $i + 1 < $section_count; $i += 2 ) {
 			$worker_id = (int) $sections[ $i ];
-			preg_match_all( '/#\s*(features\/[a-z]+\.feature:\d+)/', $sections[ $i + 1 ], $matches );
+			$section   = str_replace( '\\', '/', $sections[ $i + 1 ] );
+			preg_match_all( '/#\s*(features\/[a-z]+\.feature:\d+)/', $section, $matches );
 			$unique_matches = array_values( array_unique( $matches[1] ) );
 			if ( 0 === $worker_id ) {
 				$worker0 = $unique_matches;
@@ -900,7 +901,8 @@ PHP;
 		$section_count = count( $sections );
 		for ( $i = 1; $i + 1 < $section_count; $i += 2 ) {
 			$worker_id = (int) $sections[ $i ];
-			preg_match_all( '/#\s*(features\/parallel\.feature:\d+)/', $sections[ $i + 1 ], $matches );
+			$section   = str_replace( '\\', '/', $sections[ $i + 1 ] );
+			preg_match_all( '/#\s*(features\/parallel\.feature:\d+)/', $section, $matches );
 			$ran = array_merge( $ran, $matches[1] );
 			if ( 0 === $worker_id ) {
 				$worker0 = $matches[1];
