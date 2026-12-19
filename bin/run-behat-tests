@@ -325,13 +325,33 @@ if [ -f "behat.yml" ] && [ ! -f "behat.php" ] && [ ! -f "behat.dist.php" ] && [ 
 fi
 
 # Generate the tags to apply environment-specific filters.
-# On a Docker-to-host fallback restart, keep host tag filtering active but avoid
-# repeating the filtered-scenario report and GitHub job summary append.
+# On a Docker-to-host fallback restart, keep host tag filtering active and preserve
+# any tag-generation errors or changed exclusions while suppressing identical duplicate reports.
 if [ -n "${WP_CLI_TEST_DOCKER_FALLBACK-}" ]; then
-	BEHAT_TAGS=$(GITHUB_STEP_SUMMARY="" php "$WP_CLI_TESTS_ROOT"/utils/behat-tags.php 2>/dev/null)
+	BEHAT_TAGS_ERR=$(mktemp)
+	BEHAT_TAGS_STATUS=0
+	BEHAT_TAGS=$(GITHUB_STEP_SUMMARY="" php "$WP_CLI_TESTS_ROOT"/utils/behat-tags.php 2>"${BEHAT_TAGS_ERR}") || BEHAT_TAGS_STATUS=$?
+	if [ "${BEHAT_TAGS_STATUS}" -ne 0 ]; then
+		cat "${BEHAT_TAGS_ERR}" >&2
+		rm -f "${BEHAT_TAGS_ERR}"
+		exit "${BEHAT_TAGS_STATUS}"
+	fi
+	if [ "${BEHAT_TAGS}" != "${WP_CLI_TEST_DOCKER_FALLBACK_TAGS-}" ]; then
+		cat "${BEHAT_TAGS_ERR}" >&2
+		if [ -n "${GITHUB_STEP_SUMMARY-}" ]; then
+			php "$WP_CLI_TESTS_ROOT"/utils/behat-tags.php > /dev/null 2>&1 || true
+		fi
+	fi
+	rm -f "${BEHAT_TAGS_ERR}"
 else
-	BEHAT_TAGS=$(php "$WP_CLI_TESTS_ROOT"/utils/behat-tags.php)
+	BEHAT_TAGS_STATUS=0
+	BEHAT_TAGS=$(php "$WP_CLI_TESTS_ROOT"/utils/behat-tags.php) || BEHAT_TAGS_STATUS=$?
+	if [ "${BEHAT_TAGS_STATUS}" -ne 0 ]; then
+		exit "${BEHAT_TAGS_STATUS}"
+	fi
 fi
+
+unset WP_CLI_TEST_DOCKER_FALLBACK_TAGS
 
 # Report steps that no definition matches before any scenario is set up, each
 # with the closest existing steps. Behat would only report them once a scenario
@@ -388,7 +408,7 @@ esac
 # A rerun after a parallel run covers exactly the scenarios that failed in it, which only the
 # parallel runner knows, whether or not WP_CLI_TEST_PARALLEL is set for the rerun as well.
 for arg in "$@"; do
-	if [ "$arg" = "--rerun" ] && [ -f "${TMPDIR:-/tmp}/wp-cli-test-parallel-failures.scenarios" ]; then
+	if { [ "$arg" = "--rerun" ] || [ "$arg" = "--rerun-only" ]; } && [ -f "${TMPDIR:-/tmp}/wp-cli-test-parallel-failures.scenarios" ]; then
 		exec php "$WP_CLI_TESTS_ROOT"/utils/behat-parallel.php 1 --snippets-for="WP_CLI\Tests\Context\FeatureContext" "${FORMAT_ARGS[@]}" "$BEHAT_TAGS" --strict "${BEHAT_EXTRA_ARGS[@]}" -- "$@"
 	fi
 done
@@ -414,5 +434,9 @@ fi
 if [ -n "${WP_CLI_TEST_SHARD-}" ] || { [ -n "${PARALLEL}" ] && [ "${PARALLEL}" != "1" ]; }; then
 	exec php "$WP_CLI_TESTS_ROOT"/utils/behat-parallel.php "${PARALLEL:-1}" --snippets-for="WP_CLI\Tests\Context\FeatureContext" "${FORMAT_ARGS[@]}" "$BEHAT_TAGS" --strict "${BEHAT_EXTRA_ARGS[@]}" -- "$@"
 fi
+
+# Clear any stale parallel failures list before a fresh serial run so a later
+# --rerun or --rerun-only uses Behat's host rerun cache instead of older parallel results.
+rm -f "${TMPDIR:-/tmp}/wp-cli-test-parallel-failures.scenarios"
 
 vendor/bin/behat --snippets-for="WP_CLI\Tests\Context\FeatureContext" "${FORMAT_ARGS[@]}" "$BEHAT_TAGS" --strict "${BEHAT_EXTRA_ARGS[@]}" "$@"

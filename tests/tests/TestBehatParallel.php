@@ -599,7 +599,9 @@ class TestBehatParallel extends TestCase {
 		}
 
 		// Under Docker (all 4 scenarios visible):
-		//   Shard 1/2 gets ExtOnly (918) + Light (204) = 1122 (< 1200 -> falls back to host).
+		//   Shard 1/2 gets ExtOnly (918) + Light (204) = 1122 (< 1200), but because ExtOnly is excluded
+		//   on the host it must NOT skip Docker for cost (it tries Docker first, then falls back on
+		//   container build failure while preserving its shard assignment).
 		//   Shard 2/2 gets HeavyOne (816) + HeavyTwo (714) = 1530 (>= 1200 -> stays in Docker).
 		$bin_dir = $this->write_fake_docker();
 
@@ -625,12 +627,28 @@ class TestBehatParallel extends TestCase {
 			$bin_dir
 		);
 		$this->assertSame( 0, $shard1['exit_code'], $shard1['output'] );
-		$this->assertStringContainsString( 'Suite cost (1122) is below the Docker threshold (1200). Running the scenarios without Docker.', $shard1['output'] );
-		$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $shard1['output'] );
+		$this->assertStringNotContainsString( 'is below the Docker threshold', $shard1['output'] );
+		$this->assertStringContainsString( 'FAKE_DOCKER_BUILD', $shard1['output'] );
 
 		// Shard 1/2 on host must run ONLY Light (ExtOnly excluded by host; HeavyOne & HeavyTwo belong to Shard 2/2).
 		$host_shard1_paths = $this->get_shard_scenarios();
 		$this->assertSame( [ $path_by_id['Light'] ], $host_shard1_paths );
+
+		// When every scenario in Shard 1/2 IS eligible on the host, cost-based fallback skips Docker directly.
+		$eligible_contents = str_replace( "  @require-extension-wp_cli_nonexistent_ext\n", '', $contents );
+		file_put_contents( $this->temp_dir . '/features/mixed.feature', $eligible_contents );
+		$shard1_eligible = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_SHARD'    => '1/2',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir
+		);
+		$this->assertSame( 0, $shard1_eligible['exit_code'], $shard1_eligible['output'] );
+		$this->assertStringContainsString( 'Suite cost (1122) is below the Docker threshold (1200). Running the scenarios without Docker.', $shard1_eligible['output'] );
+		$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $shard1_eligible['output'] );
 
 		// Confirm union of Shard 1/2 (host) and Shard 2/2 (Docker) covers every host-eligible scenario exactly once.
 		require_once dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
@@ -900,6 +918,241 @@ class TestBehatParallel extends TestCase {
 		$this->assertSame( 1, substr_count( $summary, '@require-mysql' ), $summary );
 	}
 
+	public function test_rerun_only_consumes_recorded_parallel_failures(): void {
+		$this->init_temp_project( true );
+		$this->write_feature(
+			'rerun-only.feature',
+			[
+				'FailOne' => [ 'Given a step that fails while "fail-ro.flag" exists' ],
+				'PassOne' => [ 'Given an empty directory' ],
+			]
+		);
+		$bin_dir       = $this->write_fake_docker();
+		$failures_file = $this->child_tmp_dir . '/wp-cli-test-parallel-failures.scenarios';
+
+		file_put_contents( $this->temp_dir . '/fail-ro.flag', '1' );
+
+		$initial = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir
+		);
+		$this->assertSame( 1, $initial['exit_code'], $initial['output'] );
+		$this->assertFileExists( $failures_file );
+
+		// --rerun-only must execute the recorded failure (and fail while flag remains), NOT say "No failure found".
+		$rerun_fail = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir,
+			[ '--rerun-only' ]
+		);
+		$this->assertSame( 1, $rerun_fail['exit_code'], $rerun_fail['output'] );
+		$this->assertStringContainsString( '1 scenario (1 failed)', $rerun_fail['output'] );
+		$this->assertFileExists( $failures_file );
+
+		unlink( $this->temp_dir . '/fail-ro.flag' );
+		$rerun_pass = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir,
+			[ '--rerun-only' ]
+		);
+		$this->assertSame( 0, $rerun_pass['exit_code'], $rerun_pass['output'] );
+		$this->assertStringContainsString( '1 scenario (1 passed)', $rerun_pass['output'] );
+		$this->assertFileDoesNotExist( $failures_file );
+	}
+
+	public function test_serial_fallback_clears_stale_parallel_failures_file(): void {
+		$this->init_temp_project( true );
+		$this->write_feature(
+			'stale.feature',
+			[
+				'ScenarioA' => [ 'Given a step that fails while "fail-a.flag" exists' ],
+				'ScenarioB' => [ 'Given a step that fails while "fail-b.flag" exists' ],
+			]
+		);
+		$bin_dir       = $this->write_fake_docker();
+		$failures_file = $this->child_tmp_dir . '/wp-cli-test-parallel-failures.scenarios';
+
+		// Run 1: parallel run fails ScenarioA and writes parallel failures file.
+		file_put_contents( $this->temp_dir . '/fail-a.flag', '1' );
+		$run1 = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir
+		);
+		$this->assertSame( 1, $run1['exit_code'], $run1['output'] );
+		$this->assertFileExists( $failures_file );
+
+		// Run 2: fix ScenarioA, break ScenarioB, and run serially (WP_CLI_TEST_PARALLEL=1).
+		unlink( $this->temp_dir . '/fail-a.flag' );
+		file_put_contents( $this->temp_dir . '/fail-b.flag', '1' );
+		$run2 = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '1',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir
+		);
+		$this->assertSame( 1, $run2['exit_code'], $run2['output'] );
+		$this->assertFileDoesNotExist( $failures_file );
+
+		// Run 3: --rerun must execute ScenarioB (failing), not stale ScenarioA (passing).
+		$run3 = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '1',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir,
+			[ '--rerun' ]
+		);
+		$this->assertSame( 1, $run3['exit_code'], $run3['output'] );
+		$this->assertStringContainsString( '1 scenario (1 failed)', $run3['output'] );
+	}
+
+	public function test_single_worker_shard_rerun_preserves_shard_failures(): void {
+		$this->init_temp_project( true );
+		$this->write_feature(
+			'sharded.feature',
+			[
+				'One'   => [ 'Given a step that fails while "fail-shard.flag" exists' ],
+				'Two'   => [ 'Given an empty directory' ],
+				'Three' => [ 'Given an empty directory' ],
+				'Four'  => [ 'Given an empty directory' ],
+			]
+		);
+		$bin_dir       = $this->write_fake_docker();
+		$failures_file = $this->child_tmp_dir . '/wp-cli-test-parallel-failures.scenarios';
+
+		file_put_contents( $this->temp_dir . '/fail-shard.flag', '1' );
+
+		// Find which shard owns the failing scenario.
+		$shard_index = null;
+		for ( $i = 1; $i <= 2; $i++ ) {
+			$res = $this->run_behat_runner(
+				[
+					'WP_CLI_TEST_DOCKER'   => 'auto',
+					'WP_CLI_TEST_PARALLEL' => '1',
+					'WP_CLI_TEST_SHARD'    => "{$i}/2",
+					'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+				],
+				$bin_dir
+			);
+			if ( 1 === $res['exit_code'] ) {
+				$shard_index = $i;
+				break;
+			}
+		}
+		$this->assertNotNull( $shard_index, 'One of the two shards must fail.' );
+		$this->assertFileExists( $failures_file );
+
+		// --rerun-only must execute only the single failing scenario, not both shards or zero tests.
+		$rerun = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '1',
+				'WP_CLI_TEST_SHARD'    => "{$shard_index}/2",
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir,
+			[ '--rerun-only' ]
+		);
+		$this->assertSame( 1, $rerun['exit_code'], $rerun['output'] );
+		$this->assertStringContainsString( '1 scenario (1 failed)', $rerun['output'] );
+	}
+
+	public function test_rerun_retains_docker_when_failure_is_excluded_on_host(): void {
+		$this->init_temp_project( true );
+		$contents  = "Feature: docker-only.feature\n";
+		$contents .= "\n  Scenario: Host compatible\n    Given an empty directory\n";
+		$contents .= "\n  @require-extension-nonexistent_ext_for_test\n  Scenario: Docker only\n    Given an empty directory\n";
+		file_put_contents( $this->temp_dir . '/features/docker-only.feature', $contents );
+
+		$host_behat_args = [ '--tags=~@require-extension-nonexistent_ext_for_test' ];
+		$cwd             = getcwd();
+		chdir( $this->temp_dir );
+		try {
+			$this->assertFalse(
+				wp_cli_tests_selection_requires_docker(
+					[ 'features/docker-only.feature:3' ],
+					'features',
+					$host_behat_args,
+					[]
+				)
+			);
+			$this->assertTrue(
+				wp_cli_tests_selection_requires_docker(
+					[ 'features/docker-only.feature:3', 'features/docker-only.feature:7' ],
+					'features',
+					$host_behat_args,
+					[]
+				)
+			);
+		} finally {
+			if ( false !== $cwd ) {
+				chdir( $cwd );
+			}
+		}
+	}
+
+	public function test_tagged_outline_examples_are_filtered_and_costed_per_example(): void {
+		$this->init_temp_project( true );
+		$contents = <<<'GHERKIN'
+Feature: Outline tags
+
+  Scenario Outline: Split examples
+    Given a WP install with Composer
+    When I run `<cmd>`
+
+    @fast
+    Examples:
+      | cmd    |
+      | first  |
+
+    @slow
+    Examples:
+      | cmd    |
+      | second |
+      | third  |
+      | fourth |
+GHERKIN;
+		file_put_contents( $this->temp_dir . '/features/outline.feature', $contents . "\n" );
+
+		$cwd = getcwd();
+		chdir( $this->temp_dir );
+		try {
+			// Incompatible repeated tag filters across separate Examples tables must match zero scenarios.
+			$both = wp_cli_tests_collect_scenarios( 'features', [ '@fast', '@slow' ] );
+			$this->assertSame( [], $both );
+
+			// Single-tag filtering must count only the matching Examples rows, not excluded rows.
+			$fast_only = wp_cli_tests_collect_scenarios( 'features', [ '@fast' ] );
+			$slow_only = wp_cli_tests_collect_scenarios( 'features', [ '@slow' ] );
+			$this->assertCount( 1, $fast_only );
+			$this->assertCount( 1, $slow_only );
+			$this->assertSame( 3 * $fast_only[0]['cost'], $slow_only[0]['cost'] );
+		} finally {
+			if ( false !== $cwd ) {
+				chdir( $cwd );
+			}
+		}
+	}
+
 	/**
 	 * Initialize a temporary project directory for subprocess runner tests.
 	 *
@@ -1125,6 +1378,7 @@ class TestBehatParallel extends TestCase {
 			$env['WP_CLI_TEST_SHARD'],
 			$env['WP_CLI_TEST_DBTYPE'],
 			$env['WP_CLI_TEST_REQUESTED_WP_VERSION'],
+			$env['WP_CLI_TEST_STRICT_REQUIREMENTS'],
 			$env['BEHAT_PARAMS'],
 			$env['GITHUB_STEP_SUMMARY']
 		);
