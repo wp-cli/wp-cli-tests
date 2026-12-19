@@ -32,6 +32,8 @@ use SebastianBergmann\CodeCoverage\CodeCoverage;
 use SebastianBergmann\Environment\Runtime;
 use RuntimeException;
 use DirectoryIterator;
+use RecursiveDirectoryIterator;
+use RecursiveIteratorIterator;
 use WP_CLI\Extractor;
 use WP_CLI\Process;
 use WP_CLI\ProcessRun;
@@ -307,6 +309,30 @@ class FeatureContext implements Context, LegacyAnnotations {
 	}
 
 	/**
+	 * Per-run temporary directory for intermediate coverage files (`raw.jsonl` / `*.cov`).
+	 * Isolates each suite/worker invocation so an aborted run cannot contaminate a later one.
+	 *
+	 * @var ?string
+	 */
+	private static $coverage_run_dir = null;
+
+	/**
+	 * Path to the precomputed JSON file listing canonical project files for PCOV raw filtering.
+	 *
+	 * @var ?string
+	 */
+	private static $coverage_filter_file = null;
+
+	/**
+	 * Memoized environment variables for launched `wp` processes.
+	 * Reset after each suite's coverage merge so multi-suite Behat runs allocate
+	 * fresh per-suite coverage directories and filter files.
+	 *
+	 * @var array<string, string|int>|null
+	 */
+	private static $process_env_variables = null;
+
+	/**
 	 * Whether tests are currently running with code coverage collection.
 	 *
 	 * @return bool
@@ -326,42 +352,433 @@ class FeatureContext implements Context, LegacyAnnotations {
 		return \in_array( $with_xdebug, [ 'true', '1' ], true );
 	}
 
-	public static function merge_coverage_reports(): void {
+	/**
+	 * Whether PCOV is loaded and enabled in the current PHP runtime.
+	 */
+	private static function has_pcov(): bool {
+		return ( new Runtime() )->hasPCOV();
+	}
+
+	/**
+	 * Whether the installed php-code-coverage library provides a PCOV-capable driver.
+	 *
+	 * php-code-coverage v9.2+/v10+ provides Driver\Selector (which selects PCOV when available),
+	 * early v9.0–9.1 provides Driver::forLineCoverage(), and v7/v8 only uses Driver\Xdebug.
+	 *
+	 * @param string|null $selector_class       Optional Selector class name override, used by tests.
+	 * @param string|null $driver_factory_class Optional Driver factory class name override, used by tests.
+	 */
+	private static function coverage_driver_supports_pcov(
+		?string $selector_class = null,
+		?string $driver_factory_class = null
+	): bool {
+		$selector_class       = null !== $selector_class ? $selector_class : Selector::class;
+		$driver_factory_class = null !== $driver_factory_class ? $driver_factory_class : 'SebastianBergmann\CodeCoverage\Driver\Driver';
+
+		return class_exists( $selector_class )
+			|| ( class_exists( $driver_factory_class ) && method_exists( $driver_factory_class, 'forLineCoverage' ) );
+	}
+
+	/**
+	 * Whether code coverage collection will actually use PCOV in this runtime.
+	 *
+	 * @param bool|null $has_pcov             Optional override for whether PCOV is active, used by tests.
+	 * @param bool|null $driver_supports_pcov Optional override for driver PCOV support, used by tests.
+	 */
+	private static function will_use_pcov_coverage( ?bool $has_pcov = null, ?bool $driver_supports_pcov = null ): bool {
+		$has_pcov             = null !== $has_pcov ? $has_pcov : self::has_pcov();
+		$driver_supports_pcov = null !== $driver_supports_pcov ? $driver_supports_pcov : self::coverage_driver_supports_pcov();
+
+		return $has_pcov && $driver_supports_pcov;
+	}
+
+	/**
+	 * Instantiate a line-coverage driver compatible with the installed php-code-coverage version.
+	 *
+	 * Uses Driver\Selector on v9.2+/v10+, falls back to early v9 Driver::forLineCoverage(),
+	 * and finally legacy v7/v8 Driver\Xdebug.
+	 *
+	 * @param Filter                $filter         Coverage filter to pass to v9+ drivers.
+	 * @param array<string, string> $driver_classes Optional class-name overrides used by tests.
+	 * @return \SebastianBergmann\CodeCoverage\Driver\Driver
+	 */
+	private static function create_coverage_driver( Filter $filter, array $driver_classes = [] ) {
+		$selector_class = $driver_classes['selector'] ?? Selector::class;
+		if ( class_exists( $selector_class ) ) {
+			/** @var Selector $selector */
+			$selector = new $selector_class();
+			return $selector->forLineCoverage( $filter );
+		}
+
+		$driver_factory_class = $driver_classes['driver_factory'] ?? 'SebastianBergmann\CodeCoverage\Driver\Driver';
+		if ( class_exists( $driver_factory_class ) && method_exists( $driver_factory_class, 'forLineCoverage' ) ) {
+			/** @var callable $factory */
+			$factory = [ $driver_factory_class, 'forLineCoverage' ];
+			/** @var \SebastianBergmann\CodeCoverage\Driver\Driver $driver */
+			$driver = $factory( $filter );
+			return $driver;
+		}
+
+		$legacy_xdebug_class = $driver_classes['xdebug_legacy'] ?? Xdebug::class;
+		/** @var \SebastianBergmann\CodeCoverage\Driver\Driver $driver */
+		$driver = new $legacy_xdebug_class();
+		return $driver;
+	}
+
+	/**
+	 * Resolve the RawCodeCoverageData class name for the installed php-code-coverage version.
+	 *
+	 * phpunit/php-code-coverage v10+ places it in the Data sub-namespace,
+	 * v9 places it directly under CodeCoverage, and v7/v8 do not have it.
+	 *
+	 * @param array<string> $candidates Optional class names to check, used by tests.
+	 * @return class-string|null
+	 */
+	private static function get_raw_coverage_data_class(
+		array $candidates = [
+			'SebastianBergmann\CodeCoverage\Data\RawCodeCoverageData',
+			'SebastianBergmann\CodeCoverage\RawCodeCoverageData',
+		]
+	): ?string {
+		foreach ( $candidates as $class ) {
+			if ( class_exists( $class ) && method_exists( $class, 'fromXdebugWithoutPathCoverage' ) ) {
+				return $class;
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Collect the canonical project file paths included in code coverage reports.
+	 *
+	 * Matches the filter used by utils/generate-coverage.php: all PHP files under
+	 * `php/` and `src/`, plus top-level `*-command.php` files, canonicalized with
+	 * `realpath()` to match `SebastianBergmann\CodeCoverage\Filter::includeFiles()`.
+	 *
+	 * @param string $project_dir Absolute path to the project root.
+	 * @return list<string>
+	 */
+	private static function get_project_coverage_files( string $project_dir ): array {
+		if ( '' === $project_dir || ! is_dir( $project_dir ) ) {
+			return [];
+		}
+
+		$files = [];
+
+		foreach ( new DirectoryIterator( $project_dir ) as $item ) {
+			if ( $item->isDir() && \in_array( $item->getFilename(), [ 'php', 'src' ], true ) ) {
+				foreach (
+					new RecursiveIteratorIterator(
+						new RecursiveDirectoryIterator( $item->getPathname(), RecursiveDirectoryIterator::SKIP_DOTS )
+					) as $file
+				) {
+					if ( $file->isFile() && 'php' === $file->getExtension() ) {
+						$resolved = realpath( $file->getPathname() );
+						if ( false !== $resolved ) {
+							$files[ $resolved ] = true;
+						}
+					}
+				}
+			} elseif ( $item->isFile() && false !== strpos( $item->getFilename(), '-command.php' ) ) {
+				$resolved = realpath( $item->getPathname() );
+				if ( false !== $resolved ) {
+					$files[ $resolved ] = true;
+				}
+			}
+		}
+
+		return array_keys( $files );
+	}
+
+	/**
+	 * Return the merge priority for a raw PCOV/Xdebug line status.
+	 *
+	 * Matches `SebastianBergmann\CodeCoverage\Data\ProcessedCodeCoverageData::priorityForLine()`:
+	 * executed (`1` / positive) > dead (`-2`) > unexecuted (`-1`).
+	 *
+	 * @param int $status Line status value.
+	 * @return int
+	 */
+	private static function raw_coverage_status_priority( int $status ): int {
+		if ( $status > 0 ) {
+			return 3;
+		}
+
+		if ( -2 === $status ) {
+			return 2;
+		}
+
+		return 1;
+	}
+
+	/**
+	 * Aggregate raw PCOV line coverage records from JSONL/JSON files into a single array.
+	 *
+	 * Each file contains one or more newline-delimited JSON objects mapping absolute file
+	 * paths to `[line => status]` maps (`1` executed, `-1` unexecuted, `-2` dead).
+	 * When a line appears in multiple records, the highest-priority status wins (`1 > -2 > -1`).
+	 *
+	 * @param array<string> $raw_files  Paths to raw coverage JSONL/JSON files.
+	 * @param callable|null $on_warning Optional warning reporter receiving a message string; defaults to STDERR.
+	 * @return array<string, array<int, int>>
+	 */
+	private static function aggregate_raw_coverage_files( array $raw_files, ?callable $on_warning = null ): array {
+		$merged         = [];
+		$resolved_paths = [];
+		$warn           = null !== $on_warning
+			? $on_warning
+			: static function ( string $message ): void {
+				fwrite( STDERR, $message . "\n" );
+			};
+
+		foreach ( $raw_files as $raw_file ) {
+			$handle = @fopen( $raw_file, 'rb' );
+			if ( false === $handle ) {
+				$warn( sprintf( 'WP-CLI tests warning: Could not open raw coverage file %s.', $raw_file ) );
+				continue;
+			}
+
+			$file_line = 0;
+			try {
+				while ( ! feof( $handle ) ) {
+					$line = fgets( $handle );
+					if ( false === $line ) {
+						break;
+					}
+					++$file_line;
+
+					$line = trim( $line );
+					if ( '' === $line || '{}' === $line || '[]' === $line ) {
+						continue;
+					}
+
+					$decoded = json_decode( $line, true );
+					if ( ! \is_array( $decoded ) ) {
+						$warn( sprintf( 'WP-CLI tests warning: Ignoring malformed raw coverage record in %s on line %d.', $raw_file, $file_line ) );
+						continue;
+					}
+
+					foreach ( $decoded as $file => $lines ) {
+						if ( ! \is_string( $file ) || ! \is_array( $lines ) ) {
+							continue;
+						}
+
+						if ( ! isset( $resolved_paths[ $file ] ) ) {
+							$resolved                = realpath( $file );
+							$resolved_paths[ $file ] = false !== $resolved ? $resolved : $file;
+						}
+						$canonical_file = $resolved_paths[ $file ];
+
+						if ( ! isset( $merged[ $canonical_file ] ) ) {
+							$merged[ $canonical_file ] = [];
+						}
+
+						foreach ( $lines as $line_number => $status ) {
+							$line_number = (int) $line_number;
+							$status      = (int) $status;
+
+							if (
+								! isset( $merged[ $canonical_file ][ $line_number ] )
+								|| self::raw_coverage_status_priority( $status ) > self::raw_coverage_status_priority( $merged[ $canonical_file ][ $line_number ] )
+							) {
+								$merged[ $canonical_file ][ $line_number ] = $status;
+							}
+						}
+					}
+				}
+			} finally {
+				fclose( $handle );
+			}
+		}
+
+		return $merged;
+	}
+
+	/**
+	 * Merge all collected coverage files in a directory into a CodeCoverage instance.
+	 *
+	 * Supports both raw PCOV JSONL/JSON records (`raw.jsonl`, `*.pcov.json`) and
+	 * serialized PHPReport files (`*.cov`). Merged files are removed after reading.
+	 *
+	 * Raw PCOV records are aggregated in memory into a single `RawCodeCoverageData`
+	 * snapshot, so covered lines are recorded with binary line-coverage semantics
+	 * (`count="1"` per covered line in the Clover report rather than per-step hit counts).
+	 * Set `WP_CLI_TEST_COVERAGE_RAW=0` to use per-command `.cov` serialization instead.
+	 *
+	 * @param CodeCoverage $coverage    Target coverage collector.
+	 * @param Filter       $filter      Filter associated with `$coverage`.
+	 * @param string       $source_dir  Directory containing raw/serialized coverage files.
+	 * @param string       $project_dir Project root used to populate `$filter` for raw coverage.
+	 */
+	private static function merge_coverage_directory( CodeCoverage $coverage, Filter $filter, string $source_dir, string $project_dir ): void {
+		$cov_files = [];
+		$raw_files = [];
+
+		foreach ( new DirectoryIterator( $source_dir ) as $file ) {
+			if ( ! $file->isFile() ) {
+				continue;
+			}
+
+			$filename = $file->getFilename();
+			if ( 'cov' === $file->getExtension() ) {
+				$cov_files[] = $file->getPathname();
+			} elseif ( 'raw.jsonl' === $filename || '.pcov.json' === substr( $filename, -10 ) ) {
+				$raw_files[] = $file->getPathname();
+			}
+		}
+
+		if ( ! empty( $raw_files ) ) {
+			$raw_data_class = self::get_raw_coverage_data_class();
+
+			if ( null !== $raw_data_class ) {
+				$project_files = self::get_project_coverage_files( $project_dir );
+				if ( ! empty( $project_files ) ) {
+					$filter->includeFiles( $project_files );
+				}
+
+				$merged = self::aggregate_raw_coverage_files( $raw_files );
+
+				if ( ! empty( $merged ) ) {
+					/** @var \SebastianBergmann\CodeCoverage\Data\RawCodeCoverageData $raw_data */
+					$raw_data = $raw_data_class::fromXdebugWithoutPathCoverage( $merged );
+					$coverage->append( $raw_data, 'behat' );
+				}
+			}
+
+			foreach ( $raw_files as $raw_file ) {
+				unlink( $raw_file );
+			}
+		}
+
+		foreach ( $cov_files as $cov_file ) {
+			$coverage->merge( include $cov_file );
+			unlink( $cov_file );
+		}
+	}
+
+	/**
+	 * Allocate and return the unique per-run directory for intermediate coverage files.
+	 *
+	 * @param string $project_dir Project root directory.
+	 * @param bool   $create      Whether to create the directory on disk if it does not exist.
+	 * @return string
+	 */
+	private static function get_coverage_run_dir( string $project_dir, bool $create = false ): string {
+		if ( null === self::$coverage_run_dir ) {
+			$coverage_id = self::get_coverage_id();
+			$logs_dir    = $project_dir . '/build/logs';
+			$base_dir    = '' !== $coverage_id ? "{$logs_dir}/behat-{$coverage_id}" : $logs_dir;
+
+			try {
+				$token = bin2hex( random_bytes( 6 ) );
+			} catch ( \Exception $e ) {
+				$token = str_replace( '.', '', uniqid( '', true ) );
+			}
+
+			self::$coverage_run_dir = sprintf( '%s/run-%d-%s', $base_dir, (int) getmypid(), $token );
+		}
+
+		if ( $create && ! is_dir( self::$coverage_run_dir ) ) {
+			@mkdir( self::$coverage_run_dir, 0777, true );
+		}
+
+		return self::$coverage_run_dir;
+	}
+
+	/**
+	 * Precompute the canonical project file list for raw PCOV filtering once per worker run.
+	 *
+	 * @param string $project_dir      Project root directory.
+	 * @param string $coverage_run_dir Per-run coverage directory to store the filter file in.
+	 * @return string|null Path to the written filter JSON file, or null on write failure.
+	 */
+	private static function write_coverage_filter_file( string $project_dir, string $coverage_run_dir ): ?string {
+		if ( ! is_dir( $coverage_run_dir ) && ! @mkdir( $coverage_run_dir, 0777, true ) && ! is_dir( $coverage_run_dir ) ) {
+			return null;
+		}
+
+		$filter_file = "{$coverage_run_dir}/filter-files.json";
+		$encoded     = json_encode( self::get_project_coverage_files( $project_dir ), JSON_UNESCAPED_SLASHES );
+		if ( false === $encoded ) {
+			return null;
+		}
+
+		if ( ! self::write_file_atomically( $filter_file, $encoded ) ) {
+			return null;
+		}
+
+		self::$coverage_filter_file = $filter_file;
+
+		return $filter_file;
+	}
+
+	/**
+	 * Merge all intermediate coverage files collected during the current suite run
+	 * into a single Clover XML report.
+	 *
+	 * @param \SebastianBergmann\CodeCoverage\Driver\Driver|null $driver Optional coverage driver override used by tests.
+	 */
+	public static function merge_coverage_reports( $driver = null ): void {
 		if ( ! self::running_with_code_coverage() ) {
 			return;
 		}
 
-		$filter   = new Filter();
-		$coverage = new CodeCoverage(
-			// Selector class was only added in v9.1 of the php-code-coverage library.
-			class_exists( Selector::class ) ? ( new Selector() )->forLineCoverage( $filter ) : ( new Xdebug() ),
-			$filter
-		);
+		$source_dir                  = self::$coverage_run_dir;
+		$filter_file                 = self::$coverage_filter_file;
+		self::$coverage_run_dir      = null;
+		self::$coverage_filter_file  = null;
+		self::$process_env_variables = null;
 
 		// Parallel workers each merge the coverage they collected into a report of their own,
 		// as they would otherwise merge, and remove, each other's files while those are written.
 		$coverage_id = self::get_coverage_id();
 		$logs_dir    = self::$behat_run_dir . '/build/logs';
-		$source_dir  = '' !== $coverage_id ? "{$logs_dir}/behat-{$coverage_id}" : $logs_dir;
+		$base_dir    = '' !== $coverage_id ? "{$logs_dir}/behat-{$coverage_id}" : $logs_dir;
 		$report      = '' !== $coverage_id ? "{$logs_dir}/behat-coverage-{$coverage_id}.xml" : "{$logs_dir}/behat-coverage.xml";
 
-		if ( ! is_dir( $source_dir ) ) {
+		if ( null === $source_dir || ! is_dir( $source_dir ) ) {
 			return;
 		}
 
+		if ( null !== $filter_file && is_file( $filter_file ) ) {
+			@unlink( $filter_file );
+		}
+
+		$has_coverage_files = false;
 		foreach ( new DirectoryIterator( $source_dir ) as $file ) {
-			if ( ! $file->isFile() || 'cov' !== $file->getExtension() ) {
+			if ( ! $file->isFile() ) {
 				continue;
 			}
 
-			$coverage->merge( include $file->getPathname() );
-			unlink( $file->getPathname() );
+			$filename = $file->getFilename();
+			if ( 'cov' === $file->getExtension() || 'raw.jsonl' === $filename || '.pcov.json' === substr( $filename, -10 ) ) {
+				$has_coverage_files = true;
+				break;
+			}
 		}
+
+		if ( ! $has_coverage_files ) {
+			@rmdir( $source_dir );
+			if ( $base_dir !== $logs_dir ) {
+				@rmdir( $base_dir );
+			}
+			return;
+		}
+
+		$filter   = new Filter();
+		$coverage = new CodeCoverage(
+			null !== $driver ? $driver : self::create_coverage_driver( $filter ),
+			$filter
+		);
+
+		self::merge_coverage_directory( $coverage, $filter, $source_dir, self::$behat_run_dir );
 
 		( new Clover() )->process( $coverage, $report );
 
-		if ( $source_dir !== $logs_dir ) {
-			@rmdir( $source_dir );
+		@rmdir( $source_dir );
+		if ( $base_dir !== $logs_dir ) {
+			@rmdir( $base_dir );
 		}
 	}
 
@@ -460,9 +877,10 @@ class FeatureContext implements Context, LegacyAnnotations {
 			return $bin_path;
 		}
 
-		$bin_path = getenv( 'WP_CLI_BIN_DIR' );
+		$env_bin_path = getenv( 'WP_CLI_BIN_DIR' );
 
-		if ( ! empty( $bin_path ) ) {
+		if ( is_string( $env_bin_path ) && '' !== $env_bin_path ) {
+			$bin_path = $env_bin_path;
 			return $bin_path;
 		}
 
@@ -476,7 +894,8 @@ class FeatureContext implements Context, LegacyAnnotations {
 		foreach ( $bin_paths as $path ) {
 			$full_bin_path = $path . DIRECTORY_SEPARATOR . $bin;
 			if ( is_file( $full_bin_path ) && ( Utils\is_windows() || is_executable( $full_bin_path ) ) ) {
-				return $path;
+				$bin_path = $path;
+				return $bin_path;
 			}
 		}
 
@@ -486,13 +905,12 @@ class FeatureContext implements Context, LegacyAnnotations {
 	/**
 	 * Get the environment variables required for launched `wp` processes.
 	 *
+	 * @param bool|null $has_pcov Optional override for whether PCOV is active, used by tests.
 	 * @return array<string, string|int>
 	 */
-	private static function get_process_env_variables(): array {
-		static $env = null;
-
-		if ( null !== $env ) {
-			return $env;
+	private static function get_process_env_variables( ?bool $has_pcov = null ): array {
+		if ( null !== self::$process_env_variables ) {
+			return self::$process_env_variables;
 		}
 
 		// Ensure we're using the expected `wp` binary.
@@ -541,8 +959,16 @@ class FeatureContext implements Context, LegacyAnnotations {
 			}
 		}
 
+		unset(
+			$env['WP_CLI_TEST_COVERAGE_DIR'],
+			$env['WP_CLI_TEST_COVERAGE_FILTER_FILE'],
+			$env['WP_CLI_TEST_COVERAGE_RAW']
+		);
+
 		if ( self::running_with_code_coverage() ) {
-			$has_coverage_driver = ( new Runtime() )->hasXdebug() || ( new Runtime() )->hasPCOV();
+			$has_pcov_active     = null !== $has_pcov ? $has_pcov : self::has_pcov();
+			$uses_pcov_coverage  = self::will_use_pcov_coverage( $has_pcov_active );
+			$has_coverage_driver = $uses_pcov_coverage || ( new Runtime() )->hasXdebug();
 
 			if ( ! $has_coverage_driver ) {
 				throw new RuntimeException( 'No coverage driver available. Re-run script with `--xdebug` flag, i.e. `composer behat -- --xdebug`.' );
@@ -562,6 +988,23 @@ class FeatureContext implements Context, LegacyAnnotations {
 			if ( '' !== $coverage_id ) {
 				$env['WP_CLI_TEST_COVERAGE_ID'] = $coverage_id;
 			}
+
+			$coverage_run_dir                = self::get_coverage_run_dir( self::$behat_run_dir, true );
+			$env['WP_CLI_TEST_COVERAGE_DIR'] = $coverage_run_dir;
+
+			if ( $uses_pcov_coverage ) {
+				$raw_coverage                    = getenv( 'WP_CLI_TEST_COVERAGE_RAW' );
+				$env['WP_CLI_TEST_COVERAGE_RAW'] = false !== $raw_coverage
+					? $raw_coverage
+					: ( null !== self::get_raw_coverage_data_class() ? '1' : '0' );
+
+				if ( '1' === $env['WP_CLI_TEST_COVERAGE_RAW'] ) {
+					$filter_file = self::write_coverage_filter_file( self::$behat_run_dir, $coverage_run_dir );
+					if ( null !== $filter_file ) {
+						$env['WP_CLI_TEST_COVERAGE_FILTER_FILE'] = $filter_file;
+					}
+				}
+			}
 		}
 
 		// Test fixtures routinely create project-level `wp-cli.yml` files that contain
@@ -572,7 +1015,7 @@ class FeatureContext implements Context, LegacyAnnotations {
 		$trust_project_config               = getenv( 'WP_CLI_TRUST_PROJECT_CONFIG' );
 		$env['WP_CLI_TRUST_PROJECT_CONFIG'] = false !== $trust_project_config ? $trust_project_config : '1';
 
-		$tuning_env = self::get_php_tuning_env_variables();
+		$tuning_env = self::get_php_tuning_env_variables( $has_pcov );
 		$env        = array_filter(
 			array_merge(
 				$env,
@@ -636,7 +1079,9 @@ class FeatureContext implements Context, LegacyAnnotations {
 			$env['GITHUB_TOKEN'] = $github_token;
 		}
 
-		return $env;
+		self::$process_env_variables = $env;
+
+		return self::$process_env_variables;
 	}
 
 	/**
@@ -682,19 +1127,33 @@ class FeatureContext implements Context, LegacyAnnotations {
 	/**
 	 * Get the environment variables that make the PHP processes launched by the tests cheaper.
 	 *
-	 * Xdebug is switched off unless code coverage is collected or a mode or session is requested
-	 * explicitly. The code of WP-CLI, the project under test, and the shared read-only WordPress
-	 * core cache (as well as any PHAR placed outside the mutable test directories) is kept in a
-	 * file-based opcode cache shared by all processes. Only the mutable per-scenario and per-suite
-	 * temporary directories are excluded from that cache, as scenarios create and rewrite PHP files
-	 * there and must always run the current version.
+	 * Xdebug is switched off unless code coverage is collected with Xdebug or a mode or session
+	 * is requested explicitly. The code of WP-CLI, the project under test, and the shared read-only
+	 * WordPress core cache (as well as any PHAR placed outside the mutable test directories) is kept
+	 * in a file-based opcode cache shared by all processes. Only the mutable per-scenario and
+	 * per-suite temporary directories are excluded from that cache, as scenarios create and rewrite
+	 * PHP files there and must always run the current version.
+	 *
+	 * When code coverage is collected with PCOV (and the installed php-code-coverage library
+	 * supports a PCOV driver), PHP tuning stays enabled: PCOV works cleanly with the unoptimized
+	 * (`opcache.optimization_level=0`) file cache and benefits from both cached opcodes and
+	 * disabling Xdebug if it is also installed. Coverage runs using Xdebug skip PHP tuning, as
+	 * Xdebug conflicts with OPcache and needs `XDEBUG_MODE` intact.
 	 *
 	 * Set WP_CLI_TEST_PHP_TUNING=off to launch the processes with the PHP configuration as it is.
 	 *
+	 * @param bool|null $has_pcov             Optional override for whether PCOV is active, used by tests.
+	 * @param bool|null $driver_supports_pcov Optional override for driver PCOV support, used by tests.
 	 * @return array<string, string|null> Null for variables to leave out.
 	 */
-	private static function get_php_tuning_env_variables(): array {
-		if ( 'off' === getenv( 'WP_CLI_TEST_PHP_TUNING' ) || self::running_with_code_coverage() ) {
+	private static function get_php_tuning_env_variables( ?bool $has_pcov = null, ?bool $driver_supports_pcov = null ): array {
+		if ( 'off' === getenv( 'WP_CLI_TEST_PHP_TUNING' ) ) {
+			return [];
+		}
+
+		$has_pcov = null !== $has_pcov ? $has_pcov : self::has_pcov();
+
+		if ( self::running_with_code_coverage() && ! self::will_use_pcov_coverage( $has_pcov, $driver_supports_pcov ) ) {
 			return [];
 		}
 
@@ -712,12 +1171,14 @@ class FeatureContext implements Context, LegacyAnnotations {
 		// The directories are named after the settings (and blacklist for the config dir), so that
 		// a cache or configuration written with other settings, such as by an older version of this
 		// package, is never reused or overwritten.
+		// PCOV sets ZEND_COMPILE_NO_JUMPTABLES at compile time, so keep its cache separate.
 		$settings          = [ 'opcache.enable_cli=1', 'opcache.file_cache_only=1', 'opcache.optimization_level=0' ];
+		$cache_key_inputs  = $has_pcov ? array_merge( $settings, [ 'pcov' ] ) : $settings;
 		$temp_dir          = rtrim( sys_get_temp_dir(), '/' );
 		$blacklist_entries = self::get_opcache_blacklist_entries( $temp_dir );
 		$blacklist_content = implode( "\n", $blacklist_entries ) . "\n";
-		$cache_key         = substr( md5( implode( "\n", $settings ) ), 0, 8 );
-		$config_key        = substr( md5( implode( "\n", $settings ) . "\n" . $blacklist_content ), 0, 8 );
+		$cache_key         = substr( md5( implode( "\n", $cache_key_inputs ) ), 0, 8 );
+		$config_key        = substr( md5( implode( "\n", $cache_key_inputs ) . "\n" . $blacklist_content ), 0, 8 );
 		$config_dir        = "{$temp_dir}/wp-cli-test-php-config-{$config_key}";
 		$cache_dir         = "{$temp_dir}/wp-cli-test-opcache-{$cache_key}";
 
