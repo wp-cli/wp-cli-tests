@@ -780,20 +780,25 @@ PHP
 	}
 
 	public function test_parallel_filtered_runs_handle_locale_tag_expressions_and_suite_filters(): void {
+		mkdir( $this->temp_dir . '/features/bootstrap', 0777, true );
+		$ctx_code = PHP_VERSION_ID >= 80000
+			? "<?php\nuse Behat\\Behat\\Context\\Context;\nuse Behat\\Step\\Given;\nclass PassContext implements Context {\n\t#[Given('/^an empty directory$/')]\n\tpublic function empty_dir() {}\n}\n"
+			: "<?php\nuse Behat\\Behat\\Context\\Context;\nclass PassContext implements Context {\n\t/** @Given /^an empty directory$/ */\n\tpublic function empty_dir() {}\n}\n";
+		file_put_contents( $this->temp_dir . '/features/bootstrap/PassContext.php', $ctx_code );
+
 		// Suite-configured filters in behat.yml can leave individual chunks empty even under --strict --lang=fr.
 		file_put_contents(
 			$this->temp_dir . '/behat.yml',
-			"default:\n  suites:\n    default:\n      contexts: []\n      filters:\n        tags: '~@suite-excluded'\n"
+			"default:\n  suites:\n    default:\n      contexts:\n        - PassContext\n      filters:\n        tags: '~@suite-excluded'\n"
 		);
 		$suite_contents = "Feature: Suite filter\n";
 		for ( $i = 1; $i <= 6; $i++ ) {
 			$suite_contents .= "\n  @suite-excluded\n  Scenario: Suite excluded {$i}\n    Given an empty directory\n";
 		}
-		// Keep a scenario with no undefined steps so --strict succeeds on the non-empty chunk.
-		$suite_contents .= "\n  Scenario: Suite kept\n";
+		$suite_contents .= "\n  Scenario: Suite kept\n    Given an empty directory\n";
 		file_put_contents( $this->temp_dir . '/features/expr.feature', $suite_contents );
 
-		$suite_filtered = $this->run_parallel( 4, [ '--strict', '--lang=fr' ] );
+		$suite_filtered = $this->run_runner( 4, '', [ '--strict', '--lang=fr' ], [], false );
 		$this->assertSame( 0, $suite_filtered['exit_code'], $suite_filtered['output'] );
 		$this->assertStringNotContainsString( 'No specifications found', $suite_filtered['output'] );
 
@@ -803,28 +808,34 @@ PHP
 		if ( false !== strpos( implode( "\n", $help_output ), '--tag-expression' ) ) {
 			file_put_contents(
 				$this->temp_dir . '/behat.yml',
-				"default:\n  suites:\n    default:\n      contexts: []\n"
+				"default:\n  suites:\n    default:\n      contexts:\n        - PassContext\n"
 			);
 			$contents = "Feature: Localized tag expression\n";
 			for ( $i = 1; $i <= 4; $i++ ) {
 				$contents .= "\n  @require-sqlite @skip-windows\n  Scenario: Excluded by tag-expression {$i}\n    Given an empty directory\n";
 			}
 			for ( $i = 1; $i <= 2; $i++ ) {
-				$contents .= "\n  @require-sqlite\n  Scenario: Kept SQLite {$i}\n";
+				$contents .= "\n  @require-sqlite\n  Scenario: Kept SQLite {$i}\n    Given an empty directory\n";
 			}
 			file_put_contents( $this->temp_dir . '/features/expr.feature', $contents );
 
-			$localized = $this->run_parallel(
+			$localized = $this->run_runner(
 				4,
-				[ '--strict', '--tags=@require-sqlite', '--tag-expression=not @skip-windows', '--lang=fr' ]
+				'',
+				[ '--strict', '--tags=@require-sqlite', '--tag-expression=not @skip-windows', '--lang=fr' ],
+				[],
+				false
 			);
 			$this->assertSame( 0, $localized['exit_code'], $localized['output'] );
 			$this->assertStringNotContainsString( 'No specifications found', $localized['output'] );
 
 			// Under --strict, when EVERY chunk in an unsharded run is filtered out, the run must still fail.
-			$all_filtered = $this->run_parallel(
+			$all_filtered = $this->run_runner(
 				4,
-				[ '--strict', '--lang=fr', '--tag-expression=@does-not-exist' ]
+				'',
+				[ '--strict', '--lang=fr', '--tag-expression=@does-not-exist' ],
+				[],
+				false
 			);
 			$this->assertNotSame( 0, $all_filtered['exit_code'], 'All-empty unsharded --strict run must fail: ' . $all_filtered['output'] );
 		}
@@ -1445,10 +1456,11 @@ SH;
 	 * @param string                $shard     Value of WP_CLI_TEST_SHARD, or empty string for none.
 	 * @param string[]              $user_args Arguments passed to run-behat-tests.
 	 * @param array<string, string> $extra_env Additional environment overrides.
+	 * @param bool                  $dry_run   Whether to pass `--dry-run` to Behat.
 	 * @return array{output: string, exit_code: int}
 	 */
-	private function run_runner( int $workers, string $shard, array $user_args = [], array $extra_env = [] ): array {
-		return $this->finish_runner_process( $this->start_runner_process( $workers, $shard, $user_args, $extra_env ) );
+	private function run_runner( int $workers, string $shard, array $user_args = [], array $extra_env = [], bool $dry_run = true ): array {
+		return $this->finish_runner_process( $this->start_runner_process( $workers, $shard, $user_args, $extra_env, $dry_run ) );
 	}
 
 	/**
@@ -1458,9 +1470,10 @@ SH;
 	 * @param string                $shard     Value of WP_CLI_TEST_SHARD, or empty string for none.
 	 * @param string[]              $user_args Arguments passed to run-behat-tests.
 	 * @param array<string, string> $extra_env Additional environment overrides.
+	 * @param bool                  $dry_run   Whether to pass `--dry-run` to Behat.
 	 * @return array{proc: resource, pipe: resource}
 	 */
-	private function start_runner_process( int $workers, string $shard, array $user_args = [], array $extra_env = [] ): array {
+	private function start_runner_process( int $workers, string $shard, array $user_args = [], array $extra_env = [], bool $dry_run = true ): array {
 		$script      = dirname( dirname( __DIR__ ) ) . '/utils/behat-parallel.php';
 		$format_args = [ '--format=progress' ];
 		foreach ( $user_args as $arg ) {
@@ -1470,7 +1483,8 @@ SH;
 			}
 		}
 
-		$command = array_merge( [ PHP_BINARY, $script, (string) $workers, '--dry-run' ], $format_args, [ '--' ], $user_args );
+		$base_args = $dry_run ? [ '--dry-run' ] : [];
+		$command   = array_merge( [ PHP_BINARY, $script, (string) $workers ], $base_args, $format_args, [ '--' ], $user_args );
 
 		$isolated_tmp = $this->temp_dir . '/tmp';
 		$env          = array_merge(
