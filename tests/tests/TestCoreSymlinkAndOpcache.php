@@ -508,6 +508,18 @@ class TestCoreSymlinkAndOpcache extends TestCase {
 					new StepNode( 'When', 'I run `wp --skip-plugins --path=subdir find .`', [], 3, 'When' ),
 				],
 			],
+			'wp find with quoted global flag'       => [
+				[
+					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
+					new StepNode( 'When', 'I run `wp "--path={RUN_DIR}" find . --format=count`', [], 3, 'When' ),
+				],
+			],
+			'INVOKE_WP_CLI find'                    => [
+				[
+					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
+					new StepNode( 'When', 'I run `{INVOKE_WP_CLI_WITH_PHP_ARGS-} find . --format=count`', [], 3, 'When' ),
+				],
+			],
 		];
 	}
 

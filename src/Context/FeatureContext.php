@@ -54,7 +54,7 @@ class FeatureContext implements Context, LegacyAnnotations {
 	 *
 	 * @var string
 	 */
-	private const WP_CORE_MODIFICATION_PATTERN = '/wp-includes|wp-admin|\b(?:WPINC|BLOCKS_PATH)\b|\bcore\b[^\n`]*\b(?:update|upgrade|download|verify-checksums|is-installed)\b|\bchecksum\b[^\n`]*\bcore\b|\blanguage\b[^\n`]*\bcore\b|\bcron\b[^\n`]*\b(?:event\b[^\n`]*\brun|test)\b|\bwp(?:\s+(?:--(?:[^\s\'"]|\'[^\']*\'|"[^"]*")+|@[^\s]+))*\s+find\b|\bi18n\s+make-|\bdist-archive\b/i';
+	private const WP_CORE_MODIFICATION_PATTERN = '/wp-includes|wp-admin|\b(?:WPINC|BLOCKS_PATH)\b|\bcore\b[^\n`]*\b(?:update|upgrade|download|verify-checksums|is-installed)\b|\bchecksum\b[^\n`]*\bcore\b|\blanguage\b[^\n`]*\bcore\b|\bcron\b[^\n`]*\b(?:event\b[^\n`]*\brun|test)\b|(?:\bwp\b|\{INVOKE_WP_CLI[^}]*\})[^\n`]*\bfind\b|\bi18n\s+make-|\bdist-archive\b/i';
 
 	/**
 	 * The result of the last command run with `When I run` or `When I try`. Lives until the end of the scenario.
