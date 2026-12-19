@@ -38,6 +38,11 @@ const WP_CLI_TESTS_SHARED_RESOURCES = '#localhost:\d+|127\.0\.0\.1:\d+|built-in 
 const WP_CLI_TESTS_DOCKER_SOCKET_DIR = '/run/wp-cli-tests-mysqld';
 
 /**
+ * Default image repository for the prebuilt Docker worker images.
+ */
+const WP_CLI_TESTS_DOCKER_IMAGE_PREFIX = 'ghcr.io/wp-cli/wp-cli-tests-php';
+
+/**
  * Get the file that holds the scenarios which failed in the last parallel run.
  *
  * @return string
@@ -381,22 +386,119 @@ function wp_cli_tests_docker_php_version() {
 }
 
 /**
- * Build the image the workers run in.
+ * Hash the files in the Docker build context so that any change to the image definition
+ * produces a distinct tag.
  *
- * @param string $version PHP version.
- * @return string|null Image name, or null if it could not be built.
+ * @param string|null $docker_dir Directory holding the Docker build context. Defaults to utils/docker.
+ * @return string First 12 hex characters of the SHA-256 hash.
  */
-function wp_cli_tests_docker_php_image( $version ) {
-	$image = "wp-cli-tests-php:{$version}";
+function wp_cli_tests_docker_context_hash( $docker_dir = null ) {
+	$dir = null !== $docker_dir ? $docker_dir : __DIR__ . '/docker';
+	$dir = rtrim( $dir, '/\\' );
 
-	exec( 'docker build -q -t ' . escapeshellarg( $image ) . ' --build-arg ' . escapeshellarg( "PHP_VERSION={$version}" ) . ' ' . escapeshellarg( __DIR__ . '/docker' ) . ' 2>&1', $output, $exit_code );
+	$files = [];
+	if ( is_dir( $dir ) ) {
+		$iterator = new RecursiveIteratorIterator(
+			new RecursiveDirectoryIterator( $dir, FilesystemIterator::SKIP_DOTS )
+		);
+		foreach ( $iterator as $item ) {
+			/** @var SplFileInfo $item */
+			if ( ! $item->isFile() ) {
+				continue;
+			}
+			$path     = $item->getPathname();
+			$relative = str_replace( '\\', '/', substr( $path, strlen( $dir ) + 1 ) );
+			$files[]  = $relative;
+		}
+	}
+
+	sort( $files, SORT_STRING );
+
+	$context = hash_init( 'sha256' );
+	foreach ( $files as $relative ) {
+		$file_hash = (string) hash_file( 'sha256', $dir . '/' . $relative );
+		hash_update( $context, $relative . "\0" . $file_hash . "\n" );
+	}
+
+	return substr( hash_final( $context ), 0, 12 );
+}
+
+/**
+ * Get the image repository prefix for prebuilt Docker worker images.
+ *
+ * Set WP_CLI_TEST_DOCKER_IMAGE_PREFIX to override the default repository, or to an empty
+ * string to disable pulling prebuilt images and build locally instead.
+ *
+ * @return string Repository prefix, or an empty string when remote pulls are disabled.
+ */
+function wp_cli_tests_docker_image_prefix() {
+	$prefix = getenv( 'WP_CLI_TEST_DOCKER_IMAGE_PREFIX' );
+	if ( false === $prefix ) {
+		return WP_CLI_TESTS_DOCKER_IMAGE_PREFIX;
+	}
+
+	return rtrim( trim( $prefix ), '/' );
+}
+
+/**
+ * Get the local and remote Docker image tags for a PHP version and Docker build context.
+ *
+ * @param string      $version    PHP version.
+ * @param string|null $docker_dir Directory holding the Docker build context. Defaults to utils/docker.
+ * @return array{local: string, remote: string|null}
+ */
+function wp_cli_tests_docker_php_image_tags( $version, $docker_dir = null ) {
+	$hash   = wp_cli_tests_docker_context_hash( $docker_dir );
+	$tag    = "{$version}-{$hash}";
+	$prefix = wp_cli_tests_docker_image_prefix();
+
+	return [
+		'local'  => "wp-cli-tests-php:{$tag}",
+		'remote' => '' !== $prefix ? "{$prefix}:{$tag}" : null,
+	];
+}
+
+/**
+ * Get the image the workers run in, pulling a prebuilt one when available and building locally otherwise.
+ *
+ * @param string      $version    PHP version.
+ * @param string|null $docker_dir Directory holding the Docker build context. Defaults to utils/docker.
+ * @return string|null Image name, or null if it could not be pulled or built.
+ */
+function wp_cli_tests_docker_php_image( $version, $docker_dir = null ) {
+	$dir  = null !== $docker_dir ? $docker_dir : __DIR__ . '/docker';
+	$tags = wp_cli_tests_docker_php_image_tags( $version, $dir );
+
+	$candidates = [ $tags['local'] ];
+	if ( null !== $tags['remote'] ) {
+		$candidates[] = $tags['remote'];
+	}
+
+	foreach ( $candidates as $candidate ) {
+		$inspect_output = [];
+		exec( 'docker image inspect ' . escapeshellarg( $candidate ) . ' > /dev/null 2>&1', $inspect_output, $inspect_code );
+		if ( 0 === $inspect_code ) {
+			return $candidate;
+		}
+	}
+
+	if ( null !== $tags['remote'] ) {
+		$pull_output = [];
+		exec( 'docker pull -q ' . escapeshellarg( $tags['remote'] ) . ' > /dev/null 2>&1', $pull_output, $pull_code );
+		if ( 0 === $pull_code ) {
+			return $tags['remote'];
+		}
+	}
+
+	$build_output = [];
+	exec( 'docker build -q -t ' . escapeshellarg( $tags['local'] ) . ' --build-arg ' . escapeshellarg( "PHP_VERSION={$version}" ) . ' ' . escapeshellarg( $dir ) . ' 2>&1', $build_output, $exit_code );
 
 	if ( 0 !== $exit_code ) {
-		fwrite( STDERR, "Warning: Could not build the Docker image for PHP {$version}:\n" . implode( "\n", array_slice( $output, -5 ) ) . "\n" );
+		fwrite( STDERR, "Warning: Could not build the Docker image for PHP {$version}:\n" . implode( "\n", array_slice( $build_output, -5 ) ) . "\n" );
 		return null;
 	}
 
-	return $image;
+	return $tags['local'];
 }
 
 /**
@@ -668,6 +770,10 @@ function wp_cli_tests_docker_worker_command( $name, $php_image, $db_image, array
 		. " && {$bin}/run-behat-tests " . implode( ' ', array_map( 'escapeshellarg', array_merge( $user_args, null === $scenario_list ? [] : [ $scenario_list ] ) ) );
 
 	return $command . ' ' . escapeshellarg( $php_image ) . ' sh -c ' . escapeshellarg( $inner );
+}
+
+if ( ! isset( $argv[0] ) || realpath( $argv[0] ) !== realpath( __FILE__ ) ) {
+	return;
 }
 
 $args = array_slice( $argv, 1 );
