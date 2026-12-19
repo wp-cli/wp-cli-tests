@@ -327,7 +327,11 @@ fi
 # Generate the tags to apply environment-specific filters.
 # On a Docker-to-host fallback restart, keep host tag filtering active and preserve
 # any tag-generation errors or changed exclusions while suppressing identical duplicate reports.
+DOCKER_FALLBACK_ACTIVE=""
+DOCKER_ORIGINAL_TAGS=""
 if [ -n "${WP_CLI_TEST_DOCKER_FALLBACK-}" ]; then
+	DOCKER_FALLBACK_ACTIVE=1
+	DOCKER_ORIGINAL_TAGS="${WP_CLI_TEST_DOCKER_FALLBACK_TAGS-}"
 	BEHAT_TAGS_ERR=$(mktemp)
 	BEHAT_TAGS_STATUS=0
 	BEHAT_TAGS=$(GITHUB_STEP_SUMMARY="" php "$WP_CLI_TESTS_ROOT"/utils/behat-tags.php 2>"${BEHAT_TAGS_ERR}") || BEHAT_TAGS_STATUS=$?
@@ -404,11 +408,17 @@ PARALLEL="${WP_CLI_TEST_PARALLEL-}"
 # parallel runner knows, whether or not WP_CLI_TEST_PARALLEL is set for the rerun as well.
 for arg in "$@"; do
 	if { [ "$arg" = "--rerun" ] || [ "$arg" = "--rerun-only" ]; } && php -r 'exit( file_exists( rtrim( sys_get_temp_dir(), "/\\" ) . DIRECTORY_SEPARATOR . "wp-cli-test-parallel-failures.scenarios" ) ? 0 : 1 );'; then
+		if [ -n "${DOCKER_FALLBACK_ACTIVE}" ]; then
+			export WP_CLI_TEST_DOCKER_ORIGINAL_TAGS="${DOCKER_ORIGINAL_TAGS:---tags=}"
+		else
+			unset WP_CLI_TEST_DOCKER_ORIGINAL_TAGS
+		fi
 		exec php "$WP_CLI_TESTS_ROOT"/utils/behat-parallel.php 1 --snippets-for="WP_CLI\Tests\Context\FeatureContext" "${FORMAT_ARGS[@]}" "$BEHAT_TAGS" --strict "${BEHAT_EXTRA_ARGS[@]}" -- "$@"
 	fi
 done
 
 if [ -n "${DOCKER}" ]; then
+	unset WP_CLI_TEST_DOCKER_ORIGINAL_TAGS
 	exec php "$WP_CLI_TESTS_ROOT"/utils/behat-parallel.php "${PARALLEL:-1}" --snippets-for="WP_CLI\Tests\Context\FeatureContext" "${FORMAT_ARGS[@]}" "$BEHAT_TAGS" --strict "${BEHAT_EXTRA_ARGS[@]}" -- "$@"
 fi
 
@@ -427,8 +437,15 @@ fi
 # scenarios, so that the suite can be split across several machines. Every share is picked
 # from the same cost-balanced distribution, so together they cover every scenario exactly once.
 if [ -n "${WP_CLI_TEST_SHARD-}" ] || { [ -n "${PARALLEL}" ] && [ "${PARALLEL}" != "1" ]; }; then
+	if [ -n "${DOCKER_FALLBACK_ACTIVE}" ]; then
+		export WP_CLI_TEST_DOCKER_ORIGINAL_TAGS="${DOCKER_ORIGINAL_TAGS:---tags=}"
+	else
+		unset WP_CLI_TEST_DOCKER_ORIGINAL_TAGS
+	fi
 	exec php "$WP_CLI_TESTS_ROOT"/utils/behat-parallel.php "${PARALLEL:-1}" --snippets-for="WP_CLI\Tests\Context\FeatureContext" "${FORMAT_ARGS[@]}" "$BEHAT_TAGS" --strict "${BEHAT_EXTRA_ARGS[@]}" -- "$@"
 fi
+
+unset WP_CLI_TEST_DOCKER_ORIGINAL_TAGS
 
 # Clear any stale parallel failures list before a fresh serial run so a later
 # --rerun or --rerun-only uses Behat's host rerun cache instead of older parallel results.

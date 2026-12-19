@@ -5,9 +5,14 @@ namespace WP_CLI\Tests\Tests;
 use WP_CLI\Tests\TestCase;
 use WP_CLI\Utils;
 
+if ( ! defined( 'WP_CLI_TESTS_BEHAT_PARALLEL_LIBRARY' ) ) {
+	define( 'WP_CLI_TESTS_BEHAT_PARALLEL_LIBRARY', true );
+}
+require_once dirname( dirname( __DIR__ ) ) . '/utils/behat-parallel.php';
+
 /**
- * Parallel Behat runner behavior: Windows parallel workers, sharding via WP_CLI_TEST_SHARD,
- * and skipping Docker for small suites under WP_CLI_TEST_DOCKER=auto.
+ * Parallel scenario scheduling, cost estimation, work-stealing, Windows parallel workers,
+ * sharding via WP_CLI_TEST_SHARD, and skipping Docker for small suites under WP_CLI_TEST_DOCKER=auto.
  *
  * The runner is exercised the way run-behat-tests uses it, over feature files in a temporary
  * project. Behat itself runs with --dry-run.
@@ -564,19 +569,35 @@ PHP;
 		$fixture_failures = $this->runner_tmp_dir . DIRECTORY_SEPARATOR . 'wp-cli-test-parallel-failures.scenarios';
 		file_put_contents( $fixture_failures, "features/a.feature:3\n" );
 
-		$result = $this->run_runner( 2 );
+		$result = $this->run_runner( 2, '', [ '--format=pretty' ] );
 		$this->assertSame( 0, $result['exit_code'], $result['output'] );
-		$this->assertStringContainsString( sprintf( 'Running %d scenarios in 2 parallel workers.', count( $expected ) ), $result['output'] );
+		$this->assertStringContainsString( sprintf( 'Running %d scenarios in 2 parallel workers', count( $expected ) ), $result['output'] );
 		$this->assertStringContainsString( '--- Worker 0', $result['output'] );
 		$this->assertStringContainsString( '--- Worker 1', $result['output'] );
 		$this->assertFileDoesNotExist( $fixture_failures );
+		$this->assertDirectoryExists( $this->get_base_dir() . DIRECTORY_SEPARATOR . 'worker-1' );
 
-		$worker0 = $this->get_scenario_list( 'worker-0.scenarios' );
-		$worker1 = $this->get_scenario_list( 'worker-1.scenarios' );
+		// Parse each worker's executed scenario paths from Behat's pretty output sections.
+		$sections = preg_split( '/^--- Worker (\d+) \(/m', $result['output'], -1, PREG_SPLIT_DELIM_CAPTURE );
+		$this->assertIsArray( $sections );
+
+		$worker0       = [];
+		$worker1       = [];
+		$section_count = count( $sections );
+		for ( $i = 1; $i + 1 < $section_count; $i += 2 ) {
+			$worker_id = (int) $sections[ $i ];
+			$section   = str_replace( '\\', '/', $sections[ $i + 1 ] );
+			preg_match_all( '/#\s*(features\/[a-z]+\.feature:\d+)/', $section, $matches );
+			$unique_matches = array_values( array_unique( $matches[1] ) );
+			if ( 0 === $worker_id ) {
+				$worker0 = $unique_matches;
+			} elseif ( 1 === $worker_id ) {
+				$worker1 = $unique_matches;
+			}
+		}
 
 		$this->assertNotEmpty( $worker0 );
 		$this->assertNotEmpty( $worker1 );
-		$this->assertDirectoryExists( $this->get_base_dir() . DIRECTORY_SEPARATOR . 'worker-1' );
 
 		// Shared-resource scenario (PHP built-in web server in a.feature) must stay on worker 0.
 		$server_path = null;
@@ -667,7 +688,6 @@ PHP;
 		$this->assertStringContainsString( 'WP_CLI_TEST_SHARD is not of the form <index>/<total>', $result['output'] );
 		$this->assertStringNotContainsString( 'Running shard', $result['output'] );
 	}
-
 	public function test_selected_scenarios_ignore_the_shard(): void {
 		$this->set_up_temp_project();
 		$this->write_features();
@@ -694,7 +714,7 @@ PHP;
 		$this->assertSame( 0, $result['exit_code'], $result['output'] );
 		$this->assertStringContainsString( 'is below the Docker threshold (1200). Running the scenarios without Docker.', $result['output'] );
 		$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
-		$this->assertStringContainsString( 'Running 4 scenarios in 2 parallel workers.', $result['output'] );
+		$this->assertStringContainsString( 'Running 4 scenarios in 2 parallel workers', $result['output'] );
 		$this->assertStringNotContainsString( 'in Docker containers', $result['output'] );
 	}
 
@@ -780,7 +800,7 @@ PHP;
 		$this->assertSame( 0, $above['exit_code'], $above['output'] );
 		$this->assertStringContainsString( 'Suite cost (4) is below the Docker threshold (5). Running the scenarios without Docker.', $above['output'] );
 		$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $above['output'] );
-		$this->assertStringContainsString( 'Running 4 scenarios in 2 parallel workers.', $above['output'] );
+		$this->assertStringContainsString( 'Running 4 scenarios in 2 parallel workers', $above['output'] );
 	}
 
 	public function test_invalid_min_cost_warns_and_uses_default(): void {
@@ -824,7 +844,7 @@ PHP;
 		$this->assertStringContainsString( 'Suite cost (4) is below the Docker threshold (1200). Running the scenarios without Docker.', $result['output'] );
 		$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
 		$this->assertStringNotContainsString( 'cannot create the databases of parallel workers', $result['output'] );
-		$this->assertStringContainsString( 'Running 4 scenarios in 2 parallel workers.', $result['output'] );
+		$this->assertStringContainsString( 'Running 4 scenarios in 2 parallel workers', $result['output'] );
 		$this->assertStringNotContainsString( 'in Docker containers', $result['output'] );
 	}
 
@@ -870,7 +890,7 @@ PHP;
 		$this->assertStringContainsString( 'Suite cost (2) is below the Docker threshold (1200). Running the scenarios without Docker.', $result['output'] );
 		$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
 		$this->assertSame( 1, substr_count( $result['output'], 'Running shard 1 of 2, with 2 of 4 scenarios.' ), $result['output'] );
-		$this->assertStringContainsString( 'Running 2 scenarios in 2 parallel workers.', $result['output'] );
+		$this->assertStringContainsString( 'Running 2 scenarios in 2 parallel workers', $result['output'] );
 	}
 
 	public function test_small_rerun_auto_skips_docker_and_runs_failed_scenarios(): void {
@@ -970,10 +990,10 @@ PHP;
 		}
 
 		// Under Docker (all 4 scenarios visible):
-		//   Shard 1/2 gets ExtOnly (918) + Light (204) = 1122 (< 1200), but because ExtOnly is excluded
+		//   Shard 1/2 gets ExtOnly (900) + Light (200) = 1100 (< 1200), but because ExtOnly is excluded
 		//   on the host it must NOT skip Docker for cost (it tries Docker first, then falls back on
 		//   container build failure while preserving its shard assignment).
-		//   Shard 2/2 gets HeavyOne (816) + HeavyTwo (714) = 1530 (>= 1200 -> stays in Docker).
+		//   Shard 2/2 gets HeavyOne (800) + HeavyTwo (700) = 1500 (>= 1200 -> stays in Docker).
 		$bin_dir = $this->write_fake_docker();
 
 		$shard2 = $this->run_behat_runner(
@@ -995,15 +1015,19 @@ PHP;
 				'WP_CLI_TEST_SHARD'    => '1/2',
 				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
 			],
-			$bin_dir
+			$bin_dir,
+			[ '--format=pretty' ]
 		);
 		$this->assertSame( 0, $shard1['exit_code'], $shard1['output'] );
 		$this->assertStringNotContainsString( 'is below the Docker threshold', $shard1['output'] );
 		$this->assertStringContainsString( 'FAKE_DOCKER_BUILD', $shard1['output'] );
 
 		// Shard 1/2 on host must run ONLY Light (ExtOnly excluded by host; HeavyOne & HeavyTwo belong to Shard 2/2).
-		$host_shard1_paths = $this->get_shard_scenarios();
-		$this->assertSame( [ $path_by_id['Light'] ], $host_shard1_paths );
+		$this->assertStringContainsString( 'Running shard 1 of 2, with 1 of 3 scenarios.', $shard1['output'] );
+		$this->assertStringContainsString( 'Scenario: Light', $shard1['output'] );
+		$this->assertStringNotContainsString( 'Scenario: HeavyOne', $shard1['output'] );
+		$this->assertStringNotContainsString( 'Scenario: HeavyTwo', $shard1['output'] );
+		$host_shard1_paths = [ $path_by_id['Light'] ];
 
 		// When every scenario in Shard 1/2 IS eligible on the host, cost-based fallback skips Docker directly.
 		$eligible_contents = str_replace( "  @require-extension-wp_cli_nonexistent_ext\n", '', $contents );
@@ -1018,7 +1042,7 @@ PHP;
 			$bin_dir
 		);
 		$this->assertSame( 0, $shard1_eligible['exit_code'], $shard1_eligible['output'] );
-		$this->assertStringContainsString( 'Suite cost (1122) is below the Docker threshold (1200). Running the scenarios without Docker.', $shard1_eligible['output'] );
+		$this->assertStringContainsString( 'Suite cost (1100) is below the Docker threshold (1200). Running the scenarios without Docker.', $shard1_eligible['output'] );
 		$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $shard1_eligible['output'] );
 
 		// Confirm union of Shard 1/2 (host) and Shard 2/2 (Docker) covers every host-eligible scenario exactly once.
@@ -1026,22 +1050,22 @@ PHP;
 		$docker_scenarios = [
 			[
 				'path'   => $path_by_id['ExtOnly'],
-				'cost'   => 918,
+				'cost'   => 900,
 				'shared' => false,
 			],
 			[
 				'path'   => $path_by_id['HeavyOne'],
-				'cost'   => 816,
+				'cost'   => 800,
 				'shared' => false,
 			],
 			[
 				'path'   => $path_by_id['HeavyTwo'],
-				'cost'   => 714,
+				'cost'   => 700,
 				'shared' => false,
 			],
 			[
 				'path'   => $path_by_id['Light'],
-				'cost'   => 204,
+				'cost'   => 200,
 				'shared' => false,
 			],
 		];
@@ -1081,9 +1105,10 @@ PHP;
 		);
 
 		$this->assertSame( 0, $result['exit_code'], $result['output'] );
-		$this->assertStringContainsString( 'Suite cost (2) is below the Docker threshold (1200). Running the scenarios without Docker.', $result['output'] );
+		$this->assertStringContainsString( 'Suite cost (10) is below the Docker threshold (1200). Running the scenarios without Docker.', $result['output'] );
+		$this->assertStringContainsString( 'Running 2 scenarios in 1 parallel worker (1 chunk).', $result['output'] );
 		$this->assertStringContainsString( '2 scenarios (2 passed)', $result['output'] );
-		$this->assertFileDoesNotExist( $this->get_base_dir() . '/worker-1.scenarios' );
+		$this->assertStringNotContainsString( '--- Worker 1', $result['output'] );
 
 		// Mixed 2 shared + 1 independent with 4 requested workers collapses to 2 non-empty workers.
 		$this->write_feature(
@@ -1103,9 +1128,9 @@ PHP;
 		);
 
 		$this->assertSame( 0, $mixed['exit_code'], $mixed['output'] );
-		$this->assertStringContainsString( 'Running 3 scenarios in 2 parallel workers.', $mixed['output'] );
-		$this->assertFileDoesNotExist( $this->get_base_dir() . '/worker-2.scenarios' );
-		$this->assertFileDoesNotExist( $this->get_base_dir() . '/worker-3.scenarios' );
+		$this->assertStringContainsString( 'Running 3 scenarios in 2 parallel workers (2 chunks).', $mixed['output'] );
+		$this->assertStringNotContainsString( '--- Worker 2', $mixed['output'] );
+		$this->assertStringNotContainsString( '--- Worker 3', $mixed['output'] );
 	}
 
 	public function test_consecutive_failing_reruns_preserve_remaining_failures(): void {
@@ -1254,7 +1279,7 @@ PHP;
 			$this->assertSame( 0, $result['exit_code'], $result['output'] );
 			$this->assertStringContainsString( 'Suite cost (2) is below the Docker threshold (1200). Running the scenarios without Docker.', $result['output'] );
 			$this->assertStringNotContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
-			$this->assertStringContainsString( 'Running 2 scenarios in 2 parallel workers.', $result['output'] );
+			$this->assertStringContainsString( 'Running 2 scenarios in 2 parallel workers', $result['output'] );
 		}
 	}
 
@@ -1283,7 +1308,7 @@ PHP;
 		$this->assertSame( 0, $result['exit_code'], $result['output'] );
 		$this->assertSame( 1, substr_count( $result['output'], "WP_CLI_TEST_DBTYPE is set to 'sqlite', skipping database check." ), $result['output'] );
 		$this->assertSame( 1, substr_count( $result['output'], 'Not running 1 of 3 scenarios:' ), $result['output'] );
-		$this->assertStringContainsString( 'Running 2 scenarios in 2 parallel workers.', $result['output'] );
+		$this->assertStringContainsString( 'Running 2 scenarios in 2 parallel workers', $result['output'] );
 
 		$summary = (string) file_get_contents( $summary_file );
 		$this->assertSame( 1, substr_count( $summary, '@require-mysql' ), $summary );
@@ -1836,6 +1861,1050 @@ SH;
 		chmod( $bin_dir . '/mysql', 0755 );
 	}
 
+	public function test_unsharded_auto_run_with_mixed_outline_retains_docker(): void {
+		if ( DIRECTORY_SEPARATOR === '\\' ) {
+			$this->markTestSkipped( 'Docker runner fallback tests use POSIX shell scripts.' );
+		}
+
+		$this->init_temp_project( true );
+		$contents = <<<'GHERKIN'
+Feature: Unsharded mixed outline
+
+  Scenario Outline: Mixed extension examples
+    Given a step with <val>
+
+    @require-extension-nonexistent_ext_for_test
+    Examples:
+      | val    |
+      | docker |
+
+    Examples:
+      | val  |
+      | host |
+GHERKIN;
+		file_put_contents( $this->temp_dir . '/features/mixed-outline.feature', $contents . "\n" );
+		$bin_dir = $this->write_fake_docker();
+
+		$result = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir
+		);
+
+		// Must NOT skip Docker based on low suite cost because one Examples table is host-excluded.
+		$this->assertStringNotContainsString( 'is below the Docker threshold', $result['output'] );
+		$this->assertStringContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
+	}
+
+	public function test_docker_preparation_fallback_with_mariadb_on_mysql_host_preserves_mariadb_failure(): void {
+		if ( DIRECTORY_SEPARATOR === '\\' ) {
+			$this->markTestSkipped( 'Docker runner fallback tests use POSIX shell scripts.' );
+		}
+
+		$this->init_temp_project( true );
+		file_put_contents(
+			$this->temp_dir . '/features/host-ok.feature',
+			"Feature: Host passing\n\n  Scenario: Passes on host\n    Given an empty directory\n"
+		);
+		file_put_contents(
+			$this->temp_dir . '/features/mariadb-only.feature',
+			"Feature: MariaDB only\n\n  @require-mariadb\n  Scenario: Needs MariaDB\n    Given an empty directory\n"
+		);
+
+		$bin_dir = $this->write_fake_docker();
+		$this->write_fake_mysql( $bin_dir, true );
+
+		$failures_file = $this->child_tmp_dir . '/wp-cli-test-parallel-failures.scenarios';
+		file_put_contents( $failures_file, "features/host-ok.feature:3\nfeatures/mariadb-only.feature:4\n" );
+
+		$res = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'          => 'auto',
+				'WP_CLI_TEST_DOCKER_DB'       => 'mariadb:11',
+				'WP_CLI_TEST_PARALLEL'        => '2',
+				'WP_CLI_TEST_DBTYPE'          => 'mysql',
+				'WP_CLI_TEST_DOCKER_MIN_COST' => '1',
+			],
+			$bin_dir,
+			[ '--rerun' ]
+		);
+
+		$this->assertSame( 1, $res['exit_code'], $res['output'] );
+		$this->assertStringContainsString( 'could not be rerun on the host', $res['output'] );
+		$this->assertFileExists( $failures_file );
+		$remaining = array_values( array_filter( explode( "\n", (string) file_get_contents( $failures_file ) ) ) );
+		$this->assertSame( [ 'features/mariadb-only.feature:4' ], $remaining );
+	}
+
+	public function test_absolute_failure_paths_preserve_docker_only_failures_on_rerun(): void {
+		if ( DIRECTORY_SEPARATOR === '\\' ) {
+			$this->markTestSkipped( 'Docker runner fallback tests use POSIX shell scripts.' );
+		}
+
+		$this->init_temp_project( true );
+		file_put_contents(
+			$this->temp_dir . '/features/host-ok.feature',
+			"Feature: Host passing\n\n  Scenario: Passes on host\n    Given an empty directory\n"
+		);
+		file_put_contents(
+			$this->temp_dir . '/features/docker-only.feature',
+			"Feature: Docker only\n\n  @require-extension-nonexistent_ext_for_test\n  Scenario: Needs Docker extension\n    Given an empty directory\n"
+		);
+
+		$abs_ok     = $this->temp_dir . '/features/host-ok.feature:3';
+		$abs_docker = $this->temp_dir . '/features/docker-only.feature:4';
+
+		$cwd = getcwd();
+		chdir( (string) $this->temp_dir );
+		try {
+			$this->assertTrue(
+				wp_cli_tests_selection_requires_docker(
+					[ $abs_docker ],
+					'features',
+					[ '--tags=~@require-extension-nonexistent_ext_for_test' ],
+					[]
+				)
+			);
+			$costs = wp_cli_tests_collect_cost_map( 'features' );
+			$this->assertArrayHasKey( $abs_docker, $costs );
+			$this->assertArrayHasKey( 'features/docker-only.feature:4', $costs );
+		} finally {
+			if ( false !== $cwd ) {
+				chdir( $cwd );
+			}
+		}
+
+		$bin_dir       = $this->write_fake_docker();
+		$failures_file = $this->child_tmp_dir . '/wp-cli-test-parallel-failures.scenarios';
+		file_put_contents( $failures_file, "{$abs_ok}\n{$abs_docker}\n" );
+
+		$res = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'          => 'auto',
+				'WP_CLI_TEST_PARALLEL'        => '2',
+				'WP_CLI_TEST_DBTYPE'          => 'sqlite',
+				'WP_CLI_TEST_DOCKER_MIN_COST' => '1',
+			],
+			$bin_dir,
+			[ '--rerun' ]
+		);
+
+		$this->assertSame( 1, $res['exit_code'], $res['output'] );
+		$this->assertStringContainsString( 'could not be rerun on the host', $res['output'] );
+		$this->assertFileExists( $failures_file );
+		$remaining = array_values( array_filter( explode( "\n", (string) file_get_contents( $failures_file ) ) ) );
+		$this->assertSame( [ $abs_docker ], $remaining );
+	}
+
+	public function test_cost_model_weights_commands_not_docstring_lines(): void {
+		$big_stdout = "Then STDOUT should be:\n      \"\"\"\n"
+			. str_repeat( "      line of output\n", 40 )
+			. '      """';
+
+		$this->write_feature(
+			'cost-lines.feature',
+			[
+				'Big docstring single command' => [
+					'Given a WP install',
+					'When I run `wp option get home`',
+					$big_stdout,
+				],
+				'Ten commands short output'    => [
+					'Given a WP install',
+					'When I run `wp option get home`',
+					'And I run `wp option get blogname`',
+					'And I run `wp option get siteurl`',
+					'And I run `wp option get admin_email`',
+					'And I run `wp option get blogdescription`',
+					'And I run `wp option get posts_per_page`',
+					'And I run `wp option get date_format`',
+					'And I run `wp option get time_format`',
+					'And I run `wp option get start_of_week`',
+					'And I run `wp option get timezone_string`',
+					'Then STDOUT should be empty',
+				],
+			]
+		);
+
+		$scenarios = wp_cli_tests_collect_scenarios( $this->temp_dir . '/features', '' );
+		$this->assertCount( 2, $scenarios );
+
+		// 10 (WP install) + 2 (1 command) = 12; the 40-line docstring adds 0.
+		$this->assertSame( 12, $scenarios[0]['cost'] );
+		// 10 (WP install) + 10 * 2 (10 commands) = 30.
+		$this->assertSame( 30, $scenarios[1]['cost'] );
+		$this->assertGreaterThan( $scenarios[0]['cost'], $scenarios[1]['cost'] );
+	}
+
+	public function test_cost_model_weights_heavy_operations(): void {
+		$this->write_feature(
+			'cost-ops.feature',
+			[
+				'Empty'            => [ 'Given an empty directory' ],
+				'WP install'       => [ 'Given a WP install' ],
+				'Multisite'        => [ 'Given a WP multisite subdomain install' ],
+				'Composer install' => [ 'Given a WP install with Composer' ],
+				'Two plugins'      => [
+					'Given a WP install',
+					"And these installed and active plugins:\n      \"\"\"\n      akismet\n      hello-dolly\n      \"\"\"",
+				],
+				'Only themes'      => [
+					'Given a WP install',
+					"And only these installed themes:\n      \"\"\"\n      twentytwentyfour\n      twentytwentyfive\n      \"\"\"",
+				],
+				'Plugin CLI'       => [
+					'Given a WP install',
+					'When I run `wp plugin install akismet --activate`',
+				],
+				'Bulk posts'       => [
+					'Given a WP install',
+					'When I run `wp post generate --count=1200`',
+				],
+				'Bulk users'       => [
+					'Given a WP install',
+					'When I run `wp user generate --count=600`',
+				],
+				'Capped generate'  => [
+					'Given a WP install',
+					'When I run `wp post generate --count=10000`',
+				],
+				'Setup commands'   => [
+					'Given a WP install',
+					"And these setup commands:\n      | command | save |\n      | wp post create --post_title=A --porcelain | A |\n      | wp post create --post_title=B --porcelain | B |\n      | wp post generate --count=500 | |",
+				],
+			],
+			"  Scenario Outline: Parameterized generate\n    Given a WP install\n    When I run `wp post generate --count=<count>`\n\n    Examples:\n      | count |\n      | 10    |\n      | 500   |\n"
+		);
+
+		$scenarios = wp_cli_tests_collect_scenarios( $this->temp_dir . '/features', '' );
+		$costs     = array_column( $scenarios, 'cost' );
+
+		$this->assertSame(
+			[
+				1,    // Minimum cost for an empty scenario.
+				10,   // WP install.
+				20,   // Multisite.
+				50,   // WP install (10) + Composer (40).
+				40,   // WP install (10) + 2 plugins * 15.
+				40,   // WP install (10) + 2 themes * 15.
+				27,   // WP install (10) + command (2) + plugin install (15).
+				252,  // WP install (10) + command (2) + 1200 / 5 (240).
+				1212, // WP install (10) + command (2) + 600 * 2 (1200).
+				312,  // WP install (10) + command (2) + cap (300).
+				116,  // WP install (10) + base (3) + 3 rows + 500 / 5 (100).
+				129,  // Outline: (10 + 2 + 5) + (10 + 2 + 100).
+			],
+			$costs
+		);
+	}
+
+	public function test_shards_separate_heavy_generate_and_multisite_scenarios(): void {
+		$big_stdout = "Then STDOUT should be:\n      \"\"\"\n"
+			. str_repeat( "      large assertion line\n", 60 )
+			. '      """';
+
+		$this->write_feature(
+			'heavy.feature',
+			[
+				'Bulk posts'    => [ 'Given a WP install', 'When I run `wp post generate --count=1200`' ],
+				'Bulk users'    => [ 'Given a WP install', 'When I run `wp user generate --count=600`' ],
+				'Bulk comments' => [ 'Given a WP install', 'When I run `wp comment generate --count=1200`' ],
+				'Multisite'     => [
+					'Given a WP multisite install',
+					"And these installed and active plugins:\n      \"\"\"\n      akismet\n      wordpress-importer\n      \"\"\"",
+					'When I run `wp site generate --count=10`',
+				],
+			]
+		);
+
+		$cheap = [];
+		for ( $i = 1; $i <= 8; $i++ ) {
+			$cheap[ "Cheap {$i}" ] = [
+				'Given a WP install',
+				'When I run `wp option get home`',
+				$big_stdout,
+			];
+		}
+		$this->write_feature( 'cheap.feature', $cheap );
+
+		$scenarios = wp_cli_tests_collect_scenarios( $this->temp_dir . '/features', '' );
+
+		for ( $shard = 1; $shard <= 4; $shard++ ) {
+			$picked = wp_cli_tests_pick_shard( $scenarios, $shard, 4 );
+			$heavy  = array_filter(
+				$picked,
+				static function ( $scenario ) {
+					return false !== strpos( $scenario['path'], 'heavy.feature' );
+				}
+			);
+			$this->assertCount( 1, $heavy, "Shard {$shard}/4 should receive exactly one heavy scenario." );
+		}
+	}
+
+	public function test_create_chunks_isolates_heaviest_and_decays_toward_tail(): void {
+		$scenarios = [
+			[
+				'path'   => 'features/shared.feature:3',
+				'cost'   => 20,
+				'shared' => true,
+			],
+			[
+				'path'   => 'features/shared.feature:10',
+				'cost'   => 15,
+				'shared' => true,
+			],
+			[
+				'path'   => 'features/heavy.feature:3',
+				'cost'   => 1200,
+				'shared' => false,
+			],
+			[
+				'path'   => 'features/heavy.feature:20',
+				'cost'   => 280,
+				'shared' => false,
+			],
+			[
+				'path'   => 'features/heavy.feature:40',
+				'cost'   => 250,
+				'shared' => false,
+			],
+		];
+
+		for ( $i = 1; $i <= 60; $i++ ) {
+			$scenarios[] = [
+				'path'   => "features/regular.feature:{$i}",
+				'cost'   => 20,
+				'shared' => false,
+			];
+		}
+
+		$plan = wp_cli_tests_create_chunks( $scenarios, 4 );
+
+		$this->assertSame(
+			[ 'features/shared.feature:3', 'features/shared.feature:10' ],
+			$plan['shared']
+		);
+
+		// Leading chunks isolate the heaviest scenarios one per chunk, heaviest first.
+		$this->assertSame( [ 'features/heavy.feature:3' ], $plan['chunks'][0] );
+		$this->assertSame( [ 'features/heavy.feature:20' ], $plan['chunks'][1] );
+		$this->assertSame( [ 'features/heavy.feature:40' ], $plan['chunks'][2] );
+		$this->assertCount( 1, $plan['chunks'][3] );
+
+		// Body chunks are larger than tail chunks to amortize Behat startup while bounding tail skew.
+		$body_size = count( $plan['chunks'][4] );
+		$tail_size = count( $plan['chunks'][ count( $plan['chunks'] ) - 1 ] );
+		$this->assertGreaterThan( $tail_size, $body_size );
+
+		// Every scenario appears exactly once across shared + chunks.
+		$all = $plan['shared'];
+		foreach ( $plan['chunks'] as $chunk ) {
+			$this->assertNotEmpty( $chunk );
+			$all = array_merge( $all, $chunk );
+		}
+		$expected = array_column( $scenarios, 'path' );
+		sort( $all );
+		sort( $expected );
+		$this->assertSame( $expected, $all );
+	}
+
+	public function test_create_chunks_edge_cases(): void {
+		// All shared scenarios -> no independent chunks.
+		$all_shared = wp_cli_tests_create_chunks(
+			[
+				[
+					'path'   => 'features/s.feature:3',
+					'cost'   => 10,
+					'shared' => true,
+				],
+			],
+			4
+		);
+		$this->assertSame( [ 'features/s.feature:3' ], $all_shared['shared'] );
+		$this->assertSame( [], $all_shared['chunks'] );
+
+		// Fewer independent scenarios than workers -> one chunk each.
+		$few = wp_cli_tests_create_chunks(
+			[
+				[
+					'path'   => 'features/a.feature:3',
+					'cost'   => 5,
+					'shared' => false,
+				],
+				[
+					'path'   => 'features/b.feature:3',
+					'cost'   => 20,
+					'shared' => false,
+				],
+			],
+			4
+		);
+		$this->assertSame(
+			[ [ 'features/b.feature:3' ], [ 'features/a.feature:3' ] ],
+			$few['chunks']
+		);
+
+		// Single worker -> single combined chunk.
+		$single = wp_cli_tests_create_chunks(
+			[
+				[
+					'path'   => 'features/a.feature:3',
+					'cost'   => 5,
+					'shared' => false,
+				],
+				[
+					'path'   => 'features/b.feature:3',
+					'cost'   => 20,
+					'shared' => false,
+				],
+			],
+			1
+		);
+		$this->assertSame(
+			[ [ 'features/b.feature:3', 'features/a.feature:3' ] ],
+			$single['chunks']
+		);
+	}
+
+	public function test_claim_next_chunk_is_atomic_across_concurrent_processes(): void {
+		$this->set_up_temp_project();
+		$cursor_file  = $this->temp_dir . DIRECTORY_SEPARATOR . 'queue.journal';
+		$total_chunks = 60;
+		file_put_contents( $cursor_file, '' );
+
+		$runner = dirname( dirname( __DIR__ ) ) . DIRECTORY_SEPARATOR . 'utils' . DIRECTORY_SEPARATOR . 'behat-parallel.php';
+		$code   = "define( 'WP_CLI_TESTS_BEHAT_PARALLEL_LIBRARY', true );"
+			. 'require ' . var_export( $runner, true ) . ';'
+			. '$claimed = [];'
+			. 'while ( true ) {'
+			. '  $id = wp_cli_tests_claim_next_chunk( $argv[1], (int) $argv[2] );'
+			. '  if ( null === $id ) { break; }'
+			. '  if ( false === $id ) { exit( 2 ); }'
+			. '  $claimed[] = $id;'
+			. '  usleep( 500 );'
+			. '}'
+			. "echo implode( ',', \$claimed );";
+
+		$cmd_args = [ PHP_BINARY, '-r', $code, '--', $cursor_file, (string) $total_chunks ];
+		$cmd      = version_compare( PHP_VERSION, '7.4', '>=' )
+			? $cmd_args
+			: wp_cli_tests_proc_open_command( implode( ' ', array_map( 'escapeshellarg', $cmd_args ) ) );
+
+		$procs = [];
+		for ( $i = 0; $i < 6; $i++ ) {
+			$proc = proc_open( $cmd, [ 1 => [ 'pipe', 'w' ] ], $pipes );
+			$this->assertIsResource( $proc );
+			$procs[] = [
+				'proc' => $proc,
+				'pipe' => $pipes[1],
+			];
+		}
+
+		$all_claimed = [];
+		foreach ( $procs as $item ) {
+			$out = trim( (string) stream_get_contents( $item['pipe'] ) );
+			fclose( $item['pipe'] );
+			$this->assertSame( 0, proc_close( $item['proc'] ) );
+			if ( '' !== $out ) {
+				foreach ( explode( ',', $out ) as $value ) {
+					$all_claimed[] = (int) $value;
+				}
+			}
+		}
+
+		sort( $all_claimed );
+		$this->assertSame( range( 0, $total_chunks - 1 ), $all_claimed );
+		$this->assertNull( wp_cli_tests_claim_next_chunk( $cursor_file, $total_chunks ) );
+		$this->assertSame( implode( "\n", range( 0, $total_chunks - 1 ) ) . "\n", (string) file_get_contents( $cursor_file ) );
+	}
+
+	public function test_claim_next_chunk_distinguishes_errors_from_exhaustion(): void {
+		$this->set_up_temp_project();
+		// Non-existent parent directory causes fopen() failure -> false (not null).
+		$missing_path = $this->temp_dir . '/does-not-exist/queue.journal';
+		$this->assertFalse( wp_cli_tests_claim_next_chunk( $missing_path, 3 ) );
+
+		// Corrupt non-integer content -> false.
+		$corrupt = $this->temp_dir . '/corrupt.journal';
+		file_put_contents( $corrupt, "0\ngarbage\n" );
+		$this->assertFalse( wp_cli_tests_claim_next_chunk( $corrupt, 5 ) );
+
+		// Truncated entry missing trailing newline -> false.
+		$unterminated = $this->temp_dir . '/unterminated.journal';
+		file_put_contents( $unterminated, "0\n1" );
+		$this->assertFalse( wp_cli_tests_claim_next_chunk( $unterminated, 5 ) );
+
+		// Out-of-sequence journal entry -> false.
+		$out_of_order = $this->temp_dir . '/out-of-order.journal';
+		file_put_contents( $out_of_order, "0\n2\n" );
+		$this->assertFalse( wp_cli_tests_claim_next_chunk( $out_of_order, 5 ) );
+
+		// Valid empty journal claims 0, 1, 2 in append-only order, then returns null on exhaustion.
+		$valid = $this->temp_dir . '/valid.journal';
+		file_put_contents( $valid, '' );
+		$this->assertSame( 0, wp_cli_tests_claim_next_chunk( $valid, 3 ) );
+		$this->assertSame( 1, wp_cli_tests_claim_next_chunk( $valid, 3 ) );
+		$this->assertSame( 2, wp_cli_tests_claim_next_chunk( $valid, 3 ) );
+		$this->assertNull( wp_cli_tests_claim_next_chunk( $valid, 3 ) );
+		$this->assertSame( "0\n1\n2\n", (string) file_get_contents( $valid ) );
+
+		// Removing a live journal mid-run must fail immediately instead of restarting from 0.
+		$removed = $this->temp_dir . '/removed.journal';
+		file_put_contents( $removed, '' );
+		$this->assertSame( 0, wp_cli_tests_claim_next_chunk( $removed, 3 ) );
+		unlink( $removed );
+		$this->assertFalse( wp_cli_tests_claim_next_chunk( $removed, 3 ) );
+		$this->assertFileDoesNotExist( $removed );
+	}
+
+	public function test_parallel_work_stealing_runs_every_scenario_once_and_keeps_shared_on_worker_zero(): void {
+		$scenarios = [];
+		for ( $i = 1; $i <= 13; $i++ ) {
+			$scenarios[ "Independent {$i}" ] = [
+				'Given an empty directory',
+				'When I run `wp cli version`',
+			];
+		}
+		$scenarios['Shared server'] = [
+			'Given an empty directory',
+			'And a PHP built-in web server',
+		];
+		$scenarios['Shared tmp']    = [
+			'Given an empty directory',
+			'When I run `ls /tmp/`',
+		];
+		$this->write_feature( 'parallel.feature', $scenarios );
+
+		$expected = [];
+		$lines    = file( $this->temp_dir . '/features/parallel.feature' );
+		$this->assertIsArray( $lines );
+		foreach ( $lines as $number => $line ) {
+			if ( preg_match( '/^\s*Scenario:/', $line ) ) {
+				$expected[] = 'features/parallel.feature:' . ( $number + 1 );
+			}
+		}
+		$shared_expected = array_slice( $expected, -2 );
+		sort( $expected );
+
+		$result = $this->run_parallel( 3, [ '--format=pretty' ] );
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+		$this->assertStringContainsString( 'Running 15 scenarios in 3 parallel workers', $result['output'] );
+
+		// Parse each worker's executed scenario paths from Behat's pretty output sections.
+		$sections = preg_split( '/^--- Worker (\d+) \(/m', $result['output'], -1, PREG_SPLIT_DELIM_CAPTURE );
+		$this->assertIsArray( $sections );
+
+		$ran           = [];
+		$worker0       = [];
+		$section_count = count( $sections );
+		for ( $i = 1; $i + 1 < $section_count; $i += 2 ) {
+			$worker_id = (int) $sections[ $i ];
+			$section   = str_replace( '\\', '/', $sections[ $i + 1 ] );
+			preg_match_all( '/#\s*(features\/parallel\.feature:\d+)/', $section, $matches );
+			$ran = array_merge( $ran, $matches[1] );
+			if ( 0 === $worker_id ) {
+				$worker0 = $matches[1];
+			}
+		}
+
+		sort( $ran );
+		$this->assertSame( $expected, $ran );
+
+		foreach ( $shared_expected as $shared_path ) {
+			$this->assertContains( $shared_path, $worker0, 'Shared scenarios must execute on worker 0.' );
+		}
+
+		// Per-run temporary directory is cleaned up after the run finishes.
+		$leftover_runs = glob( $this->get_base_dir() . '/run-*' );
+		$this->assertSame( [], is_array( $leftover_runs ) ? $leftover_runs : [] );
+	}
+
+	public function test_worker_gives_each_chunk_a_unique_coverage_id_and_records_failures(): void {
+		$this->set_up_temp_project();
+		$work_dir = $this->temp_dir . '/worker-test';
+		mkdir( $work_dir, 0777, true );
+
+		$shared_file = "{$work_dir}/worker-0-shared.scenarios";
+		$chunk0_file = "{$work_dir}/chunk-0.scenarios";
+		$chunk1_file = "{$work_dir}/chunk-1.scenarios";
+		$chunk2_file = "{$work_dir}/chunk-2.scenarios";
+
+		file_put_contents( $shared_file, "features/shared.feature:3\n" );
+		file_put_contents( $chunk0_file, "features/pass.feature:3\n" );
+		file_put_contents( $chunk1_file, "features/fail.feature:3\nfeatures/fail.feature:10\n" );
+		file_put_contents( $chunk2_file, "features/crash.feature:3\nfeatures/crash.feature:12\n" );
+
+		$cursor_file = "{$work_dir}/queue.journal";
+		file_put_contents( $cursor_file, '' );
+
+		$coverage_log = "{$work_dir}/coverage-ids.log";
+		$mock_behat   = "{$work_dir}/mock-behat.php";
+		file_put_contents(
+			$mock_behat,
+			<<<'PHP'
+<?php
+$log_file = $argv[1];
+$list     = $argv[2];
+$cov_id   = (string) getenv( 'WP_CLI_TEST_COVERAGE_ID' );
+file_put_contents( $log_file, $cov_id . "\n", FILE_APPEND );
+$contents = (string) file_get_contents( $list );
+if ( false !== strpos( $contents, 'features/fail.feature:3' ) ) {
+	echo "1 Failing scenario # features/fail.feature:3\n";
+	exit( 1 );
+}
+if ( false !== strpos( $contents, 'features/crash.feature:3' ) ) {
+	echo "Fatal error: simulated crash\n";
+	exit( 255 );
+}
+echo "OK\n";
+exit( 0 );
+PHP
+		);
+
+		$config_file = "{$work_dir}/queue-config.json";
+		file_put_contents(
+			$config_file,
+			(string) json_encode(
+				[
+					'base_dir'        => $work_dir,
+					'run_dir'         => $work_dir,
+					'cursor_file'     => $cursor_file,
+					'chunks'          => [ $chunk0_file, $chunk1_file, $chunk2_file ],
+					'shared_file'     => $shared_file,
+					'command_prefix'  => [ PHP_BINARY, $mock_behat, $coverage_log ],
+					'coverage_prefix' => 'shard-2-',
+				]
+			)
+		);
+
+		ob_start();
+		$exit_code = wp_cli_tests_run_worker( $config_file, 0 );
+		ob_end_clean();
+
+		$this->assertSame( 255, $exit_code );
+
+		$coverage_ids = array_values( array_filter( explode( "\n", (string) file_get_contents( $coverage_log ) ) ) );
+		$this->assertSame(
+			[
+				'shard-2-worker-0-shared',
+				'shard-2-worker-0-c0',
+				'shard-2-worker-0-c1',
+				'shard-2-worker-0-c2',
+			],
+			$coverage_ids
+		);
+
+		$state = json_decode( (string) file_get_contents( "{$work_dir}/worker-0.state.json" ), true );
+		$this->assertIsArray( $state );
+		$this->assertSame( 4, $state['chunks'] );
+		$this->assertSame( 6, $state['scenarios'] );
+		$this->assertSame(
+			[
+				'features/fail.feature:3',
+				'features/crash.feature:3',
+				'features/crash.feature:12',
+			],
+			$state['failed']
+		);
+	}
+
+	public function test_worker_fails_on_queue_error_and_missing_chunk(): void {
+		$this->set_up_temp_project();
+		$work_dir = $this->temp_dir . '/worker-error-test';
+		mkdir( $work_dir, 0777, true );
+
+		// Corrupt claim journal must cause the worker to exit non-zero instead of treating it as empty.
+		$corrupt_journal = "{$work_dir}/corrupt.journal";
+		file_put_contents( $corrupt_journal, "not-a-number\n" );
+		$chunk0 = "{$work_dir}/chunk-0.scenarios";
+		file_put_contents( $chunk0, "features/a.feature:3\n" );
+
+		$config_corrupt = "{$work_dir}/config-corrupt.json";
+		file_put_contents(
+			$config_corrupt,
+			(string) json_encode(
+				[
+					'run_dir'         => $work_dir,
+					'cursor_file'     => $corrupt_journal,
+					'chunks'          => [ $chunk0 ],
+					'shared_file'     => null,
+					'command_prefix'  => [ PHP_BINARY, '-r', 'exit(0);' ],
+					'coverage_prefix' => '',
+				]
+			)
+		);
+
+		$this->assertSame( 1, wp_cli_tests_run_worker( $config_corrupt, 0 ) );
+
+		// Missing chunk file must also fail instead of silently skipping.
+		$valid_journal = "{$work_dir}/valid.journal";
+		file_put_contents( $valid_journal, '' );
+		$config_missing = "{$work_dir}/config-missing.json";
+		file_put_contents(
+			$config_missing,
+			(string) json_encode(
+				[
+					'run_dir'         => $work_dir,
+					'cursor_file'     => $valid_journal,
+					'chunks'          => [ "{$work_dir}/does-not-exist.scenarios" ],
+					'shared_file'     => null,
+					'command_prefix'  => [ PHP_BINARY, '-r', 'exit(0);' ],
+					'coverage_prefix' => '',
+				]
+			)
+		);
+
+		$this->assertSame( 1, wp_cli_tests_run_worker( $config_missing, 1 ) );
+	}
+
+	public function test_worker_allows_filtered_empty_chunk_only_when_enabled(): void {
+		$this->set_up_temp_project();
+		$work_dir = $this->temp_dir . '/worker-empty-chunk';
+		mkdir( $work_dir, 0777, true );
+
+		$chunk0 = "{$work_dir}/chunk-0.scenarios";
+		file_put_contents( $chunk0, "features/filtered.feature:3\n" );
+
+		$mock_empty = "{$work_dir}/mock-empty-behat.php";
+		file_put_contents(
+			$mock_empty,
+			<<<'PHP'
+<?php
+echo "Aucun scénario\nAucune étape\n0m0.01s\nNo specifications found at path(s) `{$argv[1]}`.\n";
+exit( 1 );
+PHP
+		);
+
+		// When allow_empty_chunks is true (e.g. Docker container-side tag filter), exit 0 and mark paths processed.
+		$journal_allowed = "{$work_dir}/allowed.journal";
+		file_put_contents( $journal_allowed, '' );
+		$config_allowed = "{$work_dir}/config-allowed.json";
+		file_put_contents(
+			$config_allowed,
+			(string) json_encode(
+				[
+					'run_dir'            => $work_dir,
+					'cursor_file'        => $journal_allowed,
+					'chunks'             => [ $chunk0 ],
+					'shared_file'        => null,
+					'command_prefix'     => [ PHP_BINARY, $mock_empty ],
+					'coverage_prefix'    => '',
+					'allow_empty_chunks' => true,
+				]
+			)
+		);
+
+		ob_start();
+		$allowed_code = wp_cli_tests_run_worker( $config_allowed, 0 );
+		ob_end_clean();
+
+		$this->assertSame( 0, $allowed_code );
+		$allowed_state = json_decode( (string) file_get_contents( "{$work_dir}/worker-0.state.json" ), true );
+		$this->assertIsArray( $allowed_state );
+		$this->assertSame( [ 'features/filtered.feature:3' ], $allowed_state['ran'] );
+		$this->assertSame( [], $allowed_state['failed'] );
+
+		// When allow_empty_chunks is false (unfiltered run), the same error must fail and record failures.
+		$journal_strict = "{$work_dir}/strict.journal";
+		file_put_contents( $journal_strict, '' );
+		$config_strict = "{$work_dir}/config-strict.json";
+		file_put_contents(
+			$config_strict,
+			(string) json_encode(
+				[
+					'run_dir'            => $work_dir,
+					'cursor_file'        => $journal_strict,
+					'chunks'             => [ $chunk0 ],
+					'shared_file'        => null,
+					'command_prefix'     => [ PHP_BINARY, $mock_empty ],
+					'coverage_prefix'    => '',
+					'allow_empty_chunks' => false,
+				]
+			)
+		);
+
+		ob_start();
+		$strict_code = wp_cli_tests_run_worker( $config_strict, 1 );
+		ob_end_clean();
+
+		$this->assertSame( 1, $strict_code );
+		$strict_state = json_decode( (string) file_get_contents( "{$work_dir}/worker-1.state.json" ), true );
+		$this->assertIsArray( $strict_state );
+		$this->assertSame( [ 'features/filtered.feature:3' ], $strict_state['failed'] );
+	}
+
+	public function test_parallel_filtered_tags_run_cleanly_for_equals_and_space_forms(): void {
+		$this->set_up_temp_project();
+		$contents = "Feature: Filtered\n";
+		for ( $i = 1; $i <= 4; $i++ ) {
+			$contents .= "\n  @require-sqlite\n  Scenario: SQLite {$i}\n    Given an empty directory\n";
+		}
+		for ( $i = 1; $i <= 8; $i++ ) {
+			$contents .= "\n  Scenario: Other {$i}\n    Given an empty directory\n";
+		}
+		file_put_contents( $this->temp_dir . '/features/filtered.feature', $contents );
+
+		foreach ( [ [ '--tags=@require-sqlite' ], [ '--tags', '@require-sqlite' ] ] as $tag_args ) {
+			$result = $this->run_parallel( 4, $tag_args );
+			$this->assertSame( 0, $result['exit_code'], $result['output'] );
+			$this->assertStringContainsString( 'Running 4 scenarios in 4 parallel workers (4 chunks).', $result['output'] );
+			$this->assertStringNotContainsString( 'No specifications found', $result['output'] );
+		}
+	}
+
+	public function test_parallel_filtered_runs_handle_locale_tag_expressions_and_suite_filters(): void {
+		$this->set_up_temp_project();
+		mkdir( $this->temp_dir . '/features/bootstrap', 0777, true );
+		$ctx_code = PHP_VERSION_ID >= 80000
+			? "<?php\nuse Behat\\Behat\\Context\\Context;\nuse Behat\\Step\\Given;\nclass PassContext implements Context {\n\t#[Given('/^an empty directory$/')]\n\tpublic function empty_dir() {}\n}\n"
+			: "<?php\nuse Behat\\Behat\\Context\\Context;\nclass PassContext implements Context {\n\t/** @Given /^an empty directory$/ */\n\tpublic function empty_dir() {}\n}\n";
+		file_put_contents( $this->temp_dir . '/features/bootstrap/PassContext.php', $ctx_code );
+
+		// Suite-configured filters in behat.yml can leave individual chunks empty even under --strict --lang=fr.
+		file_put_contents(
+			$this->temp_dir . '/behat.yml',
+			"default:\n  suites:\n    default:\n      contexts:\n        - PassContext\n      filters:\n        tags: '~@suite-excluded'\n"
+		);
+		$suite_contents = "Feature: Suite filter\n";
+		for ( $i = 1; $i <= 6; $i++ ) {
+			$suite_contents .= "\n  @suite-excluded\n  Scenario: Suite excluded {$i}\n    Given an empty directory\n";
+		}
+		$suite_contents .= "\n  Scenario: Suite kept\n    Given an empty directory\n";
+		file_put_contents( $this->temp_dir . '/features/expr.feature', $suite_contents );
+
+		$suite_filtered = $this->run_runner( 4, '', [ '--strict', '--lang=fr' ], [], false );
+		$this->assertSame( 0, $suite_filtered['exit_code'], $suite_filtered['output'] );
+		$this->assertStringNotContainsString( 'No specifications found', $suite_filtered['output'] );
+
+		// Exercise --tag-expression with --strict --lang=fr when supported (Behat 3.33+).
+		$help_output = [];
+		exec( escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( $this->temp_dir . '/vendor/bin/behat' ) . ' --help 2>&1', $help_output );
+		if ( false !== strpos( implode( "\n", $help_output ), '--tag-expression' ) ) {
+			file_put_contents(
+				$this->temp_dir . '/behat.yml',
+				"default:\n  suites:\n    default:\n      contexts:\n        - PassContext\n"
+			);
+			$contents = "Feature: Localized tag expression\n";
+			for ( $i = 1; $i <= 4; $i++ ) {
+				$contents .= "\n  @require-sqlite @skip-windows\n  Scenario: Excluded by tag-expression {$i}\n    Given an empty directory\n";
+			}
+			for ( $i = 1; $i <= 2; $i++ ) {
+				$contents .= "\n  @require-sqlite\n  Scenario: Kept SQLite {$i}\n    Given an empty directory\n";
+			}
+			file_put_contents( $this->temp_dir . '/features/expr.feature', $contents );
+
+			$localized = $this->run_runner(
+				4,
+				'',
+				[ '--strict', '--tags=@require-sqlite', '--tag-expression=not @skip-windows', '--lang=fr' ],
+				[],
+				false
+			);
+			$this->assertSame( 0, $localized['exit_code'], $localized['output'] );
+			$this->assertStringNotContainsString( 'No specifications found', $localized['output'] );
+
+			// Under --strict, when EVERY chunk in an unsharded run is filtered out, the run must still fail.
+			$all_filtered = $this->run_runner(
+				4,
+				'',
+				[ '--strict', '--lang=fr', '--tag-expression=@does-not-exist' ],
+				[],
+				false
+			);
+			$this->assertNotSame( 0, $all_filtered['exit_code'], 'All-empty unsharded --strict run must fail: ' . $all_filtered['output'] );
+
+			// User-supplied --allow-no-tests alongside --strict must not break partial-filter empty-chunk detection.
+			if ( false !== strpos( implode( "\n", $help_output ), '--allow-no-tests' ) ) {
+				$allow_no_tests_partial = $this->run_runner(
+					4,
+					'',
+					[ '--strict', '--lang=fr', '--tag-expression=not @skip-windows', '--allow-no-tests' ],
+					[],
+					false
+				);
+				$this->assertSame( 0, $allow_no_tests_partial['exit_code'], $allow_no_tests_partial['output'] );
+				$this->assertStringNotContainsString( 'No specifications found', $allow_no_tests_partial['output'] );
+
+				$allow_no_tests_all_empty = $this->run_runner(
+					4,
+					'',
+					[ '--strict', '--lang=fr', '--tag-expression=@does-not-exist', '--allow-no-tests' ],
+					[],
+					false
+				);
+				$this->assertNotSame( 0, $allow_no_tests_all_empty['exit_code'], 'All-empty --strict --allow-no-tests run must still fail: ' . $allow_no_tests_all_empty['output'] );
+			}
+		}
+	}
+
+	public function test_mixed_top_level_and_nested_features_are_all_discovered_and_run(): void {
+		$this->set_up_temp_project();
+		// One passing top-level scenario (empty steps so --strict passes) plus one failing nested scenario.
+		file_put_contents(
+			$this->temp_dir . '/features/top.feature',
+			"Feature: Top level\n\n  Scenario: Top passing\n"
+		);
+		mkdir( $this->temp_dir . '/features/nested', 0777, true );
+		file_put_contents(
+			$this->temp_dir . '/features/nested/deep.feature',
+			"Feature: Nested\n\n  Scenario: Nested failing\n    Given an undefined step\n"
+		);
+
+		$result = $this->run_parallel( 4, [ '--strict' ] );
+		$this->assertNotSame( 0, $result['exit_code'], 'Mixed top-level and nested features must not skip failing nested scenarios: ' . $result['output'] );
+		$this->assertStringContainsString( 'Running 2 scenarios', $result['output'] );
+	}
+
+	public function test_symlinked_feature_files_are_discovered_and_run(): void {
+		$this->set_up_temp_project();
+
+		$external_feature = $this->temp_dir . DIRECTORY_SEPARATOR . 'external-failing.feature';
+		file_put_contents(
+			$external_feature,
+			"Feature: External\n\n  Scenario: Symlinked failing\n    Given an undefined step\n"
+		);
+		file_put_contents(
+			$this->temp_dir . '/features/passing.feature',
+			"Feature: Passing\n\n  Scenario: Regular passing\n"
+		);
+
+		$link_path = $this->temp_dir . '/features/linked.feature';
+		if ( ! @symlink( $external_feature, $link_path ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Skipped if platform disallows file symlinks.
+			$this->markTestSkipped( 'File symlinks are not supported in this environment.' );
+		}
+
+		// Directory symlinks forming a cycle must still be skipped safely without looping.
+		@symlink( $this->temp_dir . '/features', $this->temp_dir . '/features/loop' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cycle guard check.
+
+		$files = wp_cli_tests_find_feature_files( $this->temp_dir . '/features' );
+		$this->assertContains( str_replace( '\\', '/', $this->temp_dir . '/features/linked.feature' ), $files );
+		$this->assertContains( str_replace( '\\', '/', $this->temp_dir . '/features/passing.feature' ), $files );
+
+		$result = $this->run_parallel( 4, [ '--strict' ] );
+		$this->assertNotSame( 0, $result['exit_code'], 'Symlinked failing feature must not be silently skipped: ' . $result['output'] );
+		$this->assertStringContainsString( 'Running 2 scenarios', $result['output'] );
+	}
+
+	public function test_empty_nonrecursive_discovery_defers_to_behat_instead_of_silently_passing(): void {
+		$this->set_up_temp_project();
+		$this->write_feature(
+			'nested.feature',
+			[
+				'Strict failing scenario' => [ 'Given an undefined step' ],
+			]
+		);
+
+		// Point BEHAT_FEATURES_FOLDER at '.' where non-recursive glob finds no *.feature files,
+		// while behat.yml's default suite still loads features/nested.feature.
+		$result = $this->run_runner( 4, '', [ '--strict' ], [ 'BEHAT_FEATURES_FOLDER' => '.' ] );
+		$this->assertNotSame( 0, $result['exit_code'], 'Must not silently exit 0 when Behat suite has failing nested features: ' . $result['output'] );
+	}
+
+	public function test_single_scenario_parallel_run_updates_and_clears_failure_tracking(): void {
+		$this->set_up_temp_project();
+		$contents = "Feature: Single match\n"
+			. "\n  @require-mysql\n  Scenario: Only MySQL scenario\n    Given an empty directory\n"
+			. "\n  Scenario: Other scenario\n    Given an empty directory\n";
+		file_put_contents( $this->temp_dir . '/features/single.feature', $contents );
+
+		$failures_file = $this->temp_dir . '/tmp/wp-cli-test-parallel-failures.scenarios';
+		file_put_contents(
+			$failures_file,
+			"features/old1.feature:3\nfeatures/old2.feature:3\nfeatures/old3.feature:3\nfeatures/old4.feature:3\n"
+		);
+
+		// A failing single-scenario parallel run must overwrite stale failures with only the new failure.
+		$fail = $this->run_parallel( 4, [ '--tags=@require-mysql', '--strict' ] );
+		$this->assertNotSame( 0, $fail['exit_code'], $fail['output'] );
+		$this->assertFileExists( $failures_file );
+		$recorded = array_values( array_filter( explode( "\n", (string) file_get_contents( $failures_file ) ) ) );
+		$this->assertSame( [ 'features/single.feature:4' ], $recorded );
+
+		// A subsequent passing single-scenario parallel run must remove the failures file.
+		$pass = $this->run_parallel( 4, [ '--tags=@require-mysql' ] );
+		$this->assertSame( 0, $pass['exit_code'], $pass['output'] );
+		$this->assertFileDoesNotExist( $failures_file );
+	}
+
+	public function test_all_shared_parallel_run_uses_worker_zero_and_records_failures(): void {
+		$this->write_feature(
+			'shared-only.feature',
+			[
+				'Shared one' => [ 'Given an empty directory', 'And a PHP built-in web server' ],
+				'Shared two' => [ 'Given an empty directory', 'When I run `ls /tmp/`' ],
+			]
+		);
+
+		// Passing all-shared run flows through worker 0 (not bypassed).
+		$pass = $this->run_parallel( 4 );
+		$this->assertSame( 0, $pass['exit_code'], $pass['output'] );
+		$this->assertStringContainsString( 'Running 2 scenarios in 1 parallel worker (1 chunk).', $pass['output'] );
+		$this->assertStringContainsString( '--- Worker 0 (2 scenarios, 1 chunk,', $pass['output'] );
+
+		// Failing all-shared run (--strict fails on undefined steps in contexts: []) records failures in isolated TMPDIR.
+		$fail = $this->run_parallel( 4, [ '--strict' ] );
+		$this->assertNotSame( 0, $fail['exit_code'], $fail['output'] );
+
+		$failures_file = $this->temp_dir . '/tmp/wp-cli-test-parallel-failures.scenarios';
+		$this->assertFileExists( $failures_file );
+		$recorded = array_values( array_filter( explode( "\n", (string) file_get_contents( $failures_file ) ) ) );
+		sort( $recorded );
+		$this->assertSame(
+			[
+				'features/shared-only.feature:3',
+				'features/shared-only.feature:7',
+			],
+			$recorded
+		);
+	}
+
+	public function test_concurrent_parallel_runs_in_same_checkout_do_not_interfere(): void {
+		$scenarios = [];
+		for ( $i = 1; $i <= 10; $i++ ) {
+			$scenarios[ "Concurrent {$i}" ] = [ 'Given an empty directory' ];
+		}
+		$this->write_feature( 'concurrent.feature', $scenarios );
+
+		$run_a = $this->start_runner_process( 3, '', [] );
+		$run_b = $this->start_runner_process( 3, '', [] );
+
+		$result_a = $this->finish_runner_process( $run_a );
+		$result_b = $this->finish_runner_process( $run_b );
+
+		$this->assertSame( 0, $result_a['exit_code'], $result_a['output'] );
+		$this->assertSame( 0, $result_b['exit_code'], $result_b['output'] );
+		$this->assertStringContainsString( 'Running 10 scenarios in 3 parallel workers', $result_a['output'] );
+		$this->assertStringContainsString( 'Running 10 scenarios in 3 parallel workers', $result_b['output'] );
+
+		$leftover_runs = glob( $this->get_base_dir() . '/run-*' );
+		$this->assertSame( [], is_array( $leftover_runs ) ? $leftover_runs : [] );
+	}
+
+	public function test_docker_worker_command_uses_persistent_worker_loop(): void {
+		$command = wp_cli_tests_docker_worker_command(
+			'wp-cli-tests-deadbeef-2',
+			'wp-cli-tests-php:8.2',
+			null,
+			[ '/tmp/base' ],
+			[ '--format=progress' ],
+			null,
+			[
+				'runner' => '/tmp/base/worker-runner.php',
+				'config' => '/tmp/base/queue-config.json',
+				'index'  => 2,
+			]
+		);
+
+		$this->assertStringContainsString( 'docker run --rm --name', $command );
+		$this->assertStringContainsString( 'worker-runner.php', $command );
+		$this->assertStringContainsString( '--worker', $command );
+		$this->assertStringContainsString( 'queue-config.json', $command );
+		$this->assertStringNotContainsString( 'run-behat-tests', $command );
+	}
+
 	public function test_docker_context_hash_is_deterministic_and_sensitive_to_changes(): void {
 		$this->set_up_temp_project();
 		require_once dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
@@ -2293,6 +3362,10 @@ SH;
 	 * @param string                  $extra     Additional Gherkin to append.
 	 */
 	private function write_feature( $name, array $scenarios, $extra = '' ): void {
+		if ( null === $this->temp_dir ) {
+			$this->set_up_temp_project();
+		}
+
 		$contents = "Feature: {$name}\n";
 		foreach ( $scenarios as $title => $steps ) {
 			$contents .= "\n  Scenario: {$title}\n    " . implode( "\n    ", $steps ) . "\n";
@@ -2393,18 +3466,49 @@ SH;
 	 * @return array{output: string, exit_code: int}
 	 */
 	private function run_shard( $shard, array $user_args = [] ): array {
-		return $this->run_runner( 1, $user_args, [ 'WP_CLI_TEST_SHARD' => $shard ] );
+		return $this->run_runner( 1, $shard, $user_args );
 	}
 
 	/**
-	 * Run utils/behat-parallel.php in the temporary project with --dry-run.
+	 * Run the runner with multiple parallel workers using --dry-run.
 	 *
-	 * @param int                   $workers   Number of parallel workers.
-	 * @param string[]              $user_args Arguments passed to run-behat-tests.
-	 * @param array<string, string> $extra_env Additional environment variables.
+	 * @param int      $workers   Number of parallel workers.
+	 * @param string[] $user_args Arguments passed to run-behat-tests.
 	 * @return array{output: string, exit_code: int}
 	 */
-	private function run_runner( int $workers, array $user_args = [], array $extra_env = [] ): array {
+	private function run_parallel( int $workers, array $user_args = [] ): array {
+		return $this->run_runner( $workers, '', $user_args );
+	}
+
+	/**
+	 * Invoke utils/behat-parallel.php in the temporary project directory.
+	 *
+	 * @param int                   $workers   Number of parallel workers.
+	 * @param string                $shard     Value of WP_CLI_TEST_SHARD, or empty string for none.
+	 * @param string[]              $user_args Arguments passed to run-behat-tests.
+	 * @param array<string, string> $extra_env Additional environment overrides.
+	 * @param bool                  $dry_run   Whether to pass `--dry-run` to Behat.
+	 * @return array{output: string, exit_code: int}
+	 */
+	private function run_runner( int $workers, string $shard = '', array $user_args = [], array $extra_env = [], bool $dry_run = true ): array {
+		return $this->finish_runner_process( $this->start_runner_process( $workers, $shard, $user_args, $extra_env, $dry_run ) );
+	}
+
+	/**
+	 * Start utils/behat-parallel.php in the temporary project directory with an isolated temporary root.
+	 *
+	 * @param int                   $workers   Number of parallel workers.
+	 * @param string                $shard     Value of WP_CLI_TEST_SHARD, or empty string for none.
+	 * @param string[]              $user_args Arguments passed to run-behat-tests.
+	 * @param array<string, string> $extra_env Additional environment overrides.
+	 * @param bool                  $dry_run   Whether to pass `--dry-run` to Behat.
+	 * @return array{proc: resource, output_file: string}
+	 */
+	private function start_runner_process( int $workers, string $shard = '', array $user_args = [], array $extra_env = [], bool $dry_run = true ): array {
+		if ( null === $this->temp_dir ) {
+			$this->set_up_temp_project();
+		}
+
 		$script = dirname( dirname( __DIR__ ) ) . DIRECTORY_SEPARATOR . 'utils' . DIRECTORY_SEPARATOR . 'behat-parallel.php';
 
 		$env = getenv();
@@ -2434,7 +3538,7 @@ SH;
 				'TMPDIR'                => (string) $this->runner_tmp_dir,
 				'TEMP'                  => (string) $this->runner_tmp_dir,
 				'TMP'                   => (string) $this->runner_tmp_dir,
-				'WP_CLI_TEST_SHARD'     => '',
+				'WP_CLI_TEST_SHARD'     => $shard,
 				'WP_CLI_TEST_DOCKER'    => '0',
 				'BEHAT_FEATURES_FOLDER' => 'features',
 			],
@@ -2462,15 +3566,27 @@ SH;
 			$env['BEHAT_PARAMS'] = $params;
 		}
 
+		$format_args = [ '--format=progress' ];
+		foreach ( $user_args as $arg ) {
+			if ( 0 === strpos( $arg, '--format' ) || '-f' === $arg ) {
+				$format_args = [];
+				break;
+			}
+		}
+
+		$base_args    = $dry_run ? [ '--dry-run' ] : [];
 		$command_args = array_merge(
-			[ PHP_BINARY, '-d', 'sys_temp_dir=' . (string) $this->runner_tmp_dir, $script, (string) $workers, '--dry-run', '--format=progress', '--' ],
+			[ PHP_BINARY, '-d', 'sys_temp_dir=' . (string) $this->runner_tmp_dir, $script, (string) $workers ],
+			$base_args,
+			$format_args,
+			[ '--' ],
 			$user_args
 		);
 		$command      = version_compare( PHP_VERSION, '7.4', '>=' )
 			? $command_args
 			: wp_cli_tests_proc_open_command( implode( ' ', array_map( 'escapeshellarg', $command_args ) ) );
 
-		$output_file = (string) $this->runner_tmp_dir . DIRECTORY_SEPARATOR . 'runner-output.log';
+		$output_file = (string) $this->runner_tmp_dir . DIRECTORY_SEPARATOR . uniqid( 'runner-output-', true ) . '.log';
 		$log_handle  = fopen( $output_file, 'wb' );
 		$this->assertIsResource( $log_handle );
 
@@ -2487,8 +3603,24 @@ SH;
 		fclose( $log_handle );
 		$this->assertIsResource( $process );
 
-		$exit_code = proc_close( $process );
-		$output    = (string) file_get_contents( $output_file );
+		return [
+			'proc'        => $process,
+			'output_file' => $output_file,
+		];
+	}
+
+	/**
+	 * Collect output and exit code from a started runner subprocess.
+	 *
+	 * @param array{proc: resource, output_file: string} $handle
+	 * @return array{output: string, exit_code: int}
+	 */
+	private function finish_runner_process( array $handle ): array {
+		$exit_code = proc_close( $handle['proc'] );
+		$output    = is_file( $handle['output_file'] ) ? (string) file_get_contents( $handle['output_file'] ) : '';
+		if ( is_file( $handle['output_file'] ) ) {
+			unlink( $handle['output_file'] );
+		}
 
 		return [
 			'output'    => $output,
