@@ -718,27 +718,104 @@ class FeatureContext implements Context, LegacyAnnotations {
 		);
 		file_put_contents( "{$config_dir}/wp-cli-tests.ini", implode( "\n", $ini ) . "\n" );
 
-		// Add to the directories PHP scans for configuration files rather than replacing them.
-		$scan_dirs = getenv( 'PHP_INI_SCAN_DIR' );
+		$base_ini = self::resolve_php_ini_scan_env();
+		if ( $base_ini['has_phprc'] ) {
+			$env['PHPRC'] = $base_ini['phprc'];
+		}
+		$env['PHP_INI_SCAN_DIR'] = ( '' !== $base_ini['scan_dirs'] ? $base_ini['scan_dirs'] . PATH_SEPARATOR : '' ) . $config_dir;
 
-		// Behat and Composer restart without Xdebug through composer/xdebug-handler, which clears
-		// the directories, and keeps the original ones in its settings, with "*" if there were none.
-		// The configuration file it points PHPRC to holds the scanned files already, so restore that too.
+		return $env;
+	}
+
+	/**
+	 * Resolve the base PHP_INI_SCAN_DIR and optional PHPRC restoration before appending
+	 * an extra scanned INI directory.
+	 *
+	 * Behat and Composer restart without Xdebug through composer/xdebug-handler, which clears
+	 * PHP_INI_SCAN_DIR and keeps the original scan dirs and PHPRC in XDEBUG_HANDLER_SETTINGS
+	 * (using "*" when a value was unset). Restoring both ensures extensions from the original
+	 * scan directories remain loaded in nested PHP processes regardless of tuning mode.
+	 *
+	 * @return array{scan_dirs: string, has_phprc: bool, phprc: string|null}
+	 */
+	private static function resolve_php_ini_scan_env(): array {
+		$scan_dirs = getenv( 'PHP_INI_SCAN_DIR' );
+		$has_phprc = false;
+		$phprc     = null;
+
 		$restart_settings = getenv( 'XDEBUG_HANDLER_SETTINGS' );
 		if ( '' === $scan_dirs && is_string( $restart_settings ) ) {
 			$restart = explode( '|', $restart_settings );
 			if ( isset( $restart[2], $restart[3] ) ) {
-				$scan_dirs    = '*' === $restart[2] ? false : $restart[2];
-				$env['PHPRC'] = '*' === $restart[3] ? null : $restart[3];
+				$scan_dirs = '*' === $restart[2] ? false : $restart[2];
+				$has_phprc = true;
+				$phprc     = '*' === $restart[3] ? null : $restart[3];
 			}
 		}
 
 		if ( false === $scan_dirs ) {
 			$scan_dirs = PHP_CONFIG_FILE_SCAN_DIR;
 		}
-		$env['PHP_INI_SCAN_DIR'] = ( '' !== $scan_dirs ? $scan_dirs . PATH_SEPARATOR : '' ) . $config_dir;
 
-		return $env;
+		return [
+			'scan_dirs' => (string) $scan_dirs,
+			'has_phprc' => $has_phprc,
+			'phprc'     => $phprc,
+		];
+	}
+
+	/**
+	 * Pick a writable directory free of PATH_SEPARATOR for a generated PHP_INI_SCAN_DIR entry.
+	 *
+	 * @param string $preferred_base Usually the worker's temporary directory.
+	 * @param string $leaf_name      Subdirectory name to create inside the chosen base.
+	 * @return string|null Full path to the created/existing scan directory, or null on failure.
+	 */
+	private static function ensure_ini_scan_dir( string $preferred_base, string $leaf_name ): ?string {
+		$candidates = [ $preferred_base ];
+
+		// Prefer the nearest non-root ancestor of $preferred_base so the scan directory
+		// stays within the caller's temporary tree whenever possible.
+		$parent = dirname( $preferred_base );
+		while ( '' !== $parent && dirname( $parent ) !== $parent ) {
+			$candidates[] = $parent;
+			$parent       = dirname( $parent );
+		}
+
+		if ( DIRECTORY_SEPARATOR === '\\' ) {
+			$local_app_data = getenv( 'LOCALAPPDATA' );
+			if ( false !== $local_app_data && '' !== $local_app_data ) {
+				$candidates[] = rtrim( $local_app_data, '/\\' ) . '\\Temp';
+			}
+			$system_root = getenv( 'SystemRoot' );
+			if ( false !== $system_root && '' !== $system_root ) {
+				$candidates[] = rtrim( $system_root, '/\\' ) . '\\Temp';
+			}
+		} else {
+			$candidates[] = '/tmp';
+			$candidates[] = '/var/tmp';
+		}
+
+		$tried = [];
+		foreach ( $candidates as $base ) {
+			$base = rtrim( $base, '/\\' );
+			if ( '' === $base || isset( $tried[ $base ] ) ) {
+				continue;
+			}
+			$tried[ $base ] = true;
+
+			$ini_dir = $base . DIRECTORY_SEPARATOR . $leaf_name;
+			if ( false !== strpos( $ini_dir, PATH_SEPARATOR ) || is_link( $ini_dir ) ) {
+				continue;
+			}
+
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Try next candidate if directory cannot be created.
+			if ( ( is_dir( $ini_dir ) || @mkdir( $ini_dir, 0700, true ) || is_dir( $ini_dir ) ) && ! is_link( $ini_dir ) ) {
+				return $ini_dir;
+			}
+		}
+
+		return null;
 	}
 
 	/**
@@ -751,49 +828,56 @@ class FeatureContext implements Context, LegacyAnnotations {
 	 * scanned INI directory.
 	 *
 	 * @param array<string, string|null> $tuning_env Environment variables already produced by get_php_tuning_env_variables().
-	 * @return array<string, string>
+	 * @return array<string, string|null>
 	 */
 	private static function get_sys_temp_dir_env_variables( array $tuning_env ): array {
 		$configured = (string) ini_get( 'sys_temp_dir' );
-		if ( '' === $configured || false !== strpbrk( $configured, "\"\r\n" ) ) {
+		if ( '' === $configured ) {
 			return [];
+		}
+
+		if ( false !== strpbrk( $configured, "\r\n" ) ) {
+			throw new RuntimeException( 'Cannot propagate sys_temp_dir containing newline characters to nested PHP processes.' );
 		}
 
 		$temp_dir = rtrim( sys_get_temp_dir(), '/\\' );
 		$key      = substr( md5( $configured ), 0, 8 );
-		$ini_dir  = $temp_dir . DIRECTORY_SEPARATOR . "wp-cli-test-php-temp-dir-{$key}";
+		$ini_dir  = self::ensure_ini_scan_dir( $temp_dir, "wp-cli-test-php-temp-dir-{$key}" );
 
-		// PHP splits PHP_INI_SCAN_DIR on PATH_SEPARATOR, so a scan directory containing it
-		// cannot be represented without breaking directory lookup.
-		if ( false !== strpos( $ini_dir, PATH_SEPARATOR ) ) {
-			return [];
+		if ( null === $ini_dir ) {
+			throw new RuntimeException(
+				sprintf(
+					"Could not create a PHP_INI_SCAN_DIR directory free of '%s' to propagate sys_temp_dir '%s'.",
+					PATH_SEPARATOR,
+					$configured
+				)
+			);
 		}
 
-		if ( ! is_dir( $ini_dir ) && ! @mkdir( $ini_dir, 0777, true ) && ! is_dir( $ini_dir ) ) {
-			return [];
-		}
-
+		$escaped  = str_replace( [ '\\', '"' ], [ '\\\\', '\\"' ], $configured );
 		$ini_file = $ini_dir . DIRECTORY_SEPARATOR . 'zz-wp-cli-tests-temp-dir.ini';
-		$content  = "sys_temp_dir = \"{$configured}\"\n";
+		$content  = "sys_temp_dir = \"{$escaped}\"\n";
 		if ( ! is_file( $ini_file ) || file_get_contents( $ini_file ) !== $content ) {
-			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort INI write; fall back cleanly on failure.
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Explicit exception thrown on failure below.
 			if ( false === @file_put_contents( $ini_file, $content ) ) {
-				return [];
+				throw new RuntimeException( sprintf( "Could not write '%s' to propagate sys_temp_dir.", $ini_file ) );
 			}
 		}
 
+		$env = [];
 		if ( isset( $tuning_env['PHP_INI_SCAN_DIR'] ) ) {
 			$scan_dirs = $tuning_env['PHP_INI_SCAN_DIR'];
 		} else {
-			$scan_dirs = getenv( 'PHP_INI_SCAN_DIR' );
-			if ( false === $scan_dirs ) {
-				$scan_dirs = PHP_CONFIG_FILE_SCAN_DIR;
+			$base_ini  = self::resolve_php_ini_scan_env();
+			$scan_dirs = $base_ini['scan_dirs'];
+			if ( $base_ini['has_phprc'] ) {
+				$env['PHPRC'] = $base_ini['phprc'];
 			}
 		}
 
-		return [
-			'PHP_INI_SCAN_DIR' => ( '' !== $scan_dirs ? $scan_dirs . PATH_SEPARATOR : '' ) . $ini_dir,
-		];
+		$env['PHP_INI_SCAN_DIR'] = ( '' !== $scan_dirs ? $scan_dirs . PATH_SEPARATOR : '' ) . $ini_dir;
+
+		return $env;
 	}
 
 	/**

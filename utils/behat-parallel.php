@@ -194,8 +194,8 @@ function wp_cli_tests_behat_command_args( array $args, $worker_tmp = null, $quot
 
 	if ( null !== $worker_tmp && '' !== $worker_tmp ) {
 		$command[] = '-d';
-		$command[] = $quote_ini && false === strpos( $worker_tmp, '"' )
-			? 'sys_temp_dir="' . $worker_tmp . '"'
+		$command[] = $quote_ini
+			? 'sys_temp_dir="' . str_replace( [ '\\', '"' ], [ '\\\\', '\\"' ], $worker_tmp ) . '"'
 			: 'sys_temp_dir=' . $worker_tmp;
 	}
 
