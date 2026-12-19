@@ -358,6 +358,42 @@ Feature: Test that WP-CLI Behat steps work as expected
     Then STDOUT should not be empty
     And the return code should be 0
 
+  @skip-windows
+  Scenario: WP installation symlinks read-only core directories
+    Given a WP installation
+    When I run `wp eval 'echo ( is_link( ABSPATH . "wp-" . "includes" ) ? "inc-link" : "inc-dir" ) . "|" . ( is_link( ABSPATH . "wp-" . "admin/includes" ) ? "admin-link" : "admin-dir" );'`
+    Then STDOUT should be:
+      """
+      inc-link|admin-link
+      """
+
+  Scenario: Modifying a file in wp-includes does not mutate the core download cache
+    Given a WP installation
+    And a wp-includes/wp-cli-test-marker.php file:
+      """
+      <?php
+      // Temporary marker file in scenario run directory.
+      """
+    Then the wp-includes/wp-cli-test-marker.php file should exist
+
+    When I run `php -r 'echo is_link("wp-includes") ? "link" : "dir";'`
+    Then STDOUT should be:
+      """
+      dir
+      """
+
+    When I run `php -r 'echo is_link("wp-admin/includes") ? "link" : "dir";'`
+    Then STDOUT should be:
+      """
+      dir
+      """
+
+    When I run `php -r 'echo empty( glob( sys_get_temp_dir() . "/wp-cli-test-core-download-cache*/wp-includes/wp-cli-test-marker.php" ) ) ? "clean" : "mutated";'`
+    Then STDOUT should be:
+      """
+      clean
+      """
+
   Scenario: Test version string comparison
     Given a WP installation
     When I run `wp core version`
