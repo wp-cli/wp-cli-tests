@@ -231,12 +231,39 @@ class TestBehatParallel extends TestCase {
 #!/bin/sh
 echo "$*" >> "$FAKE_DOCKER_LOG"
 case "$1" in
+	version)
+		if [ -n "${FAKE_SERVER_ARCH:-}" ]; then
+			echo "$FAKE_SERVER_ARCH"
+			exit 0
+		fi
+		exit 1
+		;;
 	image)
-		[ "${FAKE_INSPECT_OK:-0}" = "1" ] && exit 0
+		target=""
+		for arg in "$@"; do
+			target="$arg"
+		done
+		case "$target" in
+			wp-cli-tests-php:*)
+				if [ "${FAKE_LOCAL_INSPECT_OK:-0}" = "1" ]; then
+					[ -n "${FAKE_LOCAL_ARCH:-}" ] && echo "$FAKE_LOCAL_ARCH"
+					exit 0
+				fi
+				;;
+			*)
+				if [ "${FAKE_REMOTE_INSPECT_OK:-0}" = "1" ] || [ -f "${FAKE_PULLED_MARKER:-/nonexistent}" ]; then
+					[ -n "${FAKE_REMOTE_ARCH:-}" ] && echo "$FAKE_REMOTE_ARCH"
+					exit 0
+				fi
+				;;
+		esac
 		exit 1
 		;;
 	pull)
-		[ "${FAKE_PULL_OK:-0}" = "1" ] && exit 0
+		if [ "${FAKE_PULL_OK:-0}" = "1" ]; then
+			[ -n "${FAKE_PULLED_MARKER:-}" ] && : > "$FAKE_PULLED_MARKER"
+			exit 0
+		fi
 		exit 1
 		;;
 	build)
@@ -250,71 +277,149 @@ SH;
 		file_put_contents( $fake_bin . '/docker', $stub . "\n" );
 		chmod( $fake_bin . '/docker', 0755 );
 
-		// 1. Existing local image is returned immediately without pulling or building.
+		$pulled_marker = $this->temp_dir . '/pulled.marker';
+
+		// 1. Existing local image matching host architecture is returned immediately.
 		$res = $this->run_docker_image_helper(
 			$context_dir,
 			$fake_bin,
 			$log_file,
 			[
-				'FAKE_INSPECT_OK' => '1',
-				'FAKE_PULL_OK'    => '0',
-				'FAKE_BUILD_OK'   => '0',
+				'FAKE_SERVER_ARCH'      => 'amd64',
+				'FAKE_LOCAL_INSPECT_OK' => '1',
+				'FAKE_LOCAL_ARCH'       => 'amd64',
+				'FAKE_PULL_OK'          => '0',
+				'FAKE_BUILD_OK'         => '0',
 			]
 		);
 		$this->assertSame( $local_tag, $res['image'] );
-		$this->assertSame( [ "image inspect {$local_tag}" ], $res['calls'] );
+		$this->assertSame(
+			[
+				'version --format {{.Server.Arch}}',
+				"image inspect --format {{.Architecture}} {$local_tag}",
+			],
+			$res['calls']
+		);
 
-		// 2. Missing local image pulls prebuilt remote image without building.
+		// 2. Cached prebuilt remote image is reused when local image is absent.
 		$res = $this->run_docker_image_helper(
 			$context_dir,
 			$fake_bin,
 			$log_file,
 			[
-				'FAKE_INSPECT_OK' => '0',
-				'FAKE_PULL_OK'    => '1',
-				'FAKE_BUILD_OK'   => '0',
+				'FAKE_SERVER_ARCH'       => 'amd64',
+				'FAKE_LOCAL_INSPECT_OK'  => '0',
+				'FAKE_REMOTE_INSPECT_OK' => '1',
+				'FAKE_REMOTE_ARCH'       => 'amd64',
+				'FAKE_PULL_OK'           => '0',
+				'FAKE_BUILD_OK'          => '0',
 			]
 		);
 		$this->assertSame( $remote_tag, $res['image'] );
 		$this->assertSame(
 			[
-				"image inspect {$local_tag}",
-				"image inspect {$remote_tag}",
-				"pull -q {$remote_tag}",
+				'version --format {{.Server.Arch}}',
+				"image inspect --format {{.Architecture}} {$local_tag}",
+				"image inspect --format {{.Architecture}} {$remote_tag}",
 			],
 			$res['calls']
 		);
 
-		// 3. Failed remote pull falls back seamlessly to local docker build.
+		// 3. Missing local/remote image pulls prebuilt remote image for host platform without building.
+		if ( file_exists( $pulled_marker ) ) {
+			unlink( $pulled_marker );
+		}
 		$res = $this->run_docker_image_helper(
 			$context_dir,
 			$fake_bin,
 			$log_file,
 			[
-				'FAKE_INSPECT_OK' => '0',
-				'FAKE_PULL_OK'    => '0',
-				'FAKE_BUILD_OK'   => '1',
+				'FAKE_SERVER_ARCH'       => 'amd64',
+				'FAKE_LOCAL_INSPECT_OK'  => '0',
+				'FAKE_REMOTE_INSPECT_OK' => '0',
+				'FAKE_REMOTE_ARCH'       => 'amd64',
+				'FAKE_PULL_OK'           => '1',
+				'FAKE_PULLED_MARKER'     => $pulled_marker,
+				'FAKE_BUILD_OK'          => '0',
+			]
+		);
+		$this->assertSame( $remote_tag, $res['image'] );
+		$this->assertSame(
+			[
+				'version --format {{.Server.Arch}}',
+				"image inspect --format {{.Architecture}} {$local_tag}",
+				"image inspect --format {{.Architecture}} {$remote_tag}",
+				"pull -q --platform linux/amd64 {$remote_tag}",
+				"image inspect --format {{.Architecture}} {$remote_tag}",
+			],
+			$res['calls']
+		);
+
+		// 4. Architecture mismatch on pulled remote image falls back to native local build.
+		if ( file_exists( $pulled_marker ) ) {
+			unlink( $pulled_marker );
+		}
+		$res = $this->run_docker_image_helper(
+			$context_dir,
+			$fake_bin,
+			$log_file,
+			[
+				'FAKE_SERVER_ARCH'       => 'arm64',
+				'FAKE_LOCAL_INSPECT_OK'  => '0',
+				'FAKE_REMOTE_INSPECT_OK' => '0',
+				'FAKE_REMOTE_ARCH'       => 'amd64',
+				'FAKE_PULL_OK'           => '1',
+				'FAKE_PULLED_MARKER'     => $pulled_marker,
+				'FAKE_BUILD_OK'          => '1',
 			]
 		);
 		$this->assertSame( $local_tag, $res['image'] );
 		$this->assertSame(
 			[
-				"image inspect {$local_tag}",
-				"image inspect {$remote_tag}",
-				"pull -q {$remote_tag}",
+				'version --format {{.Server.Arch}}',
+				"image inspect --format {{.Architecture}} {$local_tag}",
+				"image inspect --format {{.Architecture}} {$remote_tag}",
+				"pull -q --platform linux/arm64 {$remote_tag}",
+				"image inspect --format {{.Architecture}} {$remote_tag}",
 				"build -q -t {$local_tag} --build-arg PHP_VERSION=8.4 {$context_dir}",
 			],
 			$res['calls']
 		);
 
-		// 4. Empty prefix skips remote inspect and pull completely.
+		// 5. Failed remote pull falls back seamlessly to local docker build.
+		$res = $this->run_docker_image_helper(
+			$context_dir,
+			$fake_bin,
+			$log_file,
+			[
+				'FAKE_SERVER_ARCH'       => 'amd64',
+				'FAKE_LOCAL_INSPECT_OK'  => '0',
+				'FAKE_REMOTE_INSPECT_OK' => '0',
+				'FAKE_PULL_OK'           => '0',
+				'FAKE_BUILD_OK'          => '1',
+			]
+		);
+		$this->assertSame( $local_tag, $res['image'] );
+		$this->assertSame(
+			[
+				'version --format {{.Server.Arch}}',
+				"image inspect --format {{.Architecture}} {$local_tag}",
+				"image inspect --format {{.Architecture}} {$remote_tag}",
+				"pull -q --platform linux/amd64 {$remote_tag}",
+				"build -q -t {$local_tag} --build-arg PHP_VERSION=8.4 {$context_dir}",
+			],
+			$res['calls']
+		);
+
+		// 6. Empty prefix skips remote inspect and pull completely.
 		$res = $this->run_docker_image_helper(
 			$context_dir,
 			$fake_bin,
 			$log_file,
 			[
 				'WP_CLI_TEST_DOCKER_IMAGE_PREFIX' => '',
-				'FAKE_INSPECT_OK'                 => '0',
+				'FAKE_SERVER_ARCH'                => 'amd64',
+				'FAKE_LOCAL_INSPECT_OK'           => '0',
 				'FAKE_PULL_OK'                    => '1',
 				'FAKE_BUILD_OK'                   => '1',
 			]
@@ -322,7 +427,34 @@ SH;
 		$this->assertSame( $local_tag, $res['image'] );
 		$this->assertSame(
 			[
-				"image inspect {$local_tag}",
+				'version --format {{.Server.Arch}}',
+				"image inspect --format {{.Architecture}} {$local_tag}",
+				"build -q -t {$local_tag} --build-arg PHP_VERSION=8.4 {$context_dir}",
+			],
+			$res['calls']
+		);
+
+		// 7. Failed pull and failed build returns null and emits diagnostic warning.
+		$res = $this->run_docker_image_helper(
+			$context_dir,
+			$fake_bin,
+			$log_file,
+			[
+				'FAKE_SERVER_ARCH'       => 'amd64',
+				'FAKE_LOCAL_INSPECT_OK'  => '0',
+				'FAKE_REMOTE_INSPECT_OK' => '0',
+				'FAKE_PULL_OK'           => '0',
+				'FAKE_BUILD_OK'          => '0',
+			]
+		);
+		$this->assertStringContainsString( 'Warning: Could not build the Docker image for PHP 8.4:', $res['image'] );
+		$this->assertStringContainsString( 'build failed', $res['image'] );
+		$this->assertSame(
+			[
+				'version --format {{.Server.Arch}}',
+				"image inspect --format {{.Architecture}} {$local_tag}",
+				"image inspect --format {{.Architecture}} {$remote_tag}",
+				"pull -q --platform linux/amd64 {$remote_tag}",
 				"build -q -t {$local_tag} --build-arg PHP_VERSION=8.4 {$context_dir}",
 			],
 			$res['calls']

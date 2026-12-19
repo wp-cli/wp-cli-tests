@@ -56,7 +56,7 @@ jobs:
   build:
     name: Build PHP ${{ matrix.php }}
     needs: prepare
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -94,7 +94,7 @@ jobs:
           IMAGE: ${{ needs.prepare.outputs.image }}:${{ matrix.php }}-${{ needs.prepare.outputs.hash }}
         run: |
           docker image inspect --format 'Image {{.RepoTags}} size: {{.Size}} bytes' "$IMAGE"
-          docker run --rm "$IMAGE" sh -c '
+          docker run --rm "$IMAGE" sh -ec '
             php -r '\''
               $required = ["exif", "gd", "mbstring", "mysqli", "pcntl", "pdo_mysql", "pdo_sqlite", "sqlite3", "zip", "Zend OPcache"];
               foreach ($required as $ext) {
@@ -123,7 +123,7 @@ jobs:
   publish:
     name: Publish PHP ${{ matrix.php }}
     needs: prepare
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -142,14 +142,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push worker image
+      - name: Build worker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: utils/docker
@@ -158,7 +151,8 @@ jobs:
             PHP_VERSION=${{ matrix.php }}
           pull: true
           no-cache: ${{ github.event_name == 'schedule' }}
-          push: true
+          push: false
+          load: true
           provenance: false
           tags: |
             ${{ needs.prepare.outputs.image }}:${{ matrix.php }}-${{ needs.prepare.outputs.hash }}
@@ -167,3 +161,49 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.description=PHP ${{ matrix.php }} worker image for WP-CLI Behat tests
             org.opencontainers.image.licenses=MIT
+
+      - name: Verify worker image
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}:${{ matrix.php }}-${{ needs.prepare.outputs.hash }}
+        run: |
+          docker image inspect --format 'Image {{.RepoTags}} size: {{.Size}} bytes' "$IMAGE"
+          docker run --rm "$IMAGE" sh -ec '
+            php -r '\''
+              $required = ["exif", "gd", "mbstring", "mysqli", "pcntl", "pdo_mysql", "pdo_sqlite", "sqlite3", "zip", "Zend OPcache"];
+              foreach ($required as $ext) {
+                if (!extension_loaded($ext)) {
+                  fwrite(STDERR, "Missing extension: $ext\n");
+                  exit(1);
+                }
+              }
+              $gd = gd_info();
+              if (empty($gd["FreeType Support"]) || (empty($gd["JPEG Support"]) && empty($gd["JPG Support"])) || empty($gd["PNG Support"])) {
+                fwrite(STDERR, "GD missing format support\n");
+                exit(1);
+              }
+              $sqlite = SQLite3::version()["versionString"];
+              if (version_compare($sqlite, "3.37", "<")) {
+                fwrite(STDERR, "SQLite too old: $sqlite\n");
+                exit(1);
+              }
+              echo "PHP " . PHP_VERSION . " OK (SQLite $sqlite)\n";
+            '\''
+            for cmd in composer curl git jq less mariadb sqlite3 svn unzip zip /usr/bin/more; do
+              command -v "$cmd" >/dev/null || { echo "Missing command: $cmd" >&2; exit 1; }
+            done
+          '
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push verified worker image
+        env:
+          IMAGE_HASHED: ${{ needs.prepare.outputs.image }}:${{ matrix.php }}-${{ needs.prepare.outputs.hash }}
+          IMAGE_FLOATING: ${{ needs.prepare.outputs.image }}:${{ matrix.php }}
+        run: |
+          docker push "$IMAGE_HASHED"
+          docker push "$IMAGE_FLOATING"

@@ -459,6 +459,44 @@ function wp_cli_tests_docker_php_image_tags( $version, $docker_dir = null ) {
 }
 
 /**
+ * Get the OCI architecture reported by the local Docker daemon (for example `amd64` or `arm64`).
+ *
+ * @return string|null Architecture identifier, or null when unavailable.
+ */
+function wp_cli_tests_docker_server_arch() {
+	$output = [];
+	exec( "docker version --format '{{.Server.Arch}}' 2>/dev/null", $output, $code );
+	if ( 0 !== $code || empty( $output ) ) {
+		return null;
+	}
+
+	$arch = trim( (string) $output[0] );
+	return '' !== $arch && 1 === preg_match( '/^[a-z0-9_.-]+$/i', $arch ) ? $arch : null;
+}
+
+/**
+ * Check whether an image exists locally and matches the Docker daemon's architecture.
+ *
+ * @param string      $image       Docker image reference.
+ * @param string|null $server_arch Expected OCI architecture, or null to skip architecture check.
+ * @return bool
+ */
+function wp_cli_tests_docker_image_matches_arch( $image, $server_arch ) {
+	$inspect_output = [];
+	exec( "docker image inspect --format '{{.Architecture}}' " . escapeshellarg( $image ) . ' 2>/dev/null', $inspect_output, $inspect_code );
+	if ( 0 !== $inspect_code ) {
+		return false;
+	}
+
+	if ( null === $server_arch ) {
+		return true;
+	}
+
+	$image_arch = isset( $inspect_output[0] ) ? trim( (string) $inspect_output[0] ) : '';
+	return '' === $image_arch || $image_arch === $server_arch;
+}
+
+/**
  * Get the image the workers run in, pulling a prebuilt one when available and building locally otherwise.
  *
  * @param string      $version    PHP version.
@@ -466,8 +504,9 @@ function wp_cli_tests_docker_php_image_tags( $version, $docker_dir = null ) {
  * @return string|null Image name, or null if it could not be pulled or built.
  */
 function wp_cli_tests_docker_php_image( $version, $docker_dir = null ) {
-	$dir  = null !== $docker_dir ? $docker_dir : __DIR__ . '/docker';
-	$tags = wp_cli_tests_docker_php_image_tags( $version, $dir );
+	$dir         = null !== $docker_dir ? $docker_dir : __DIR__ . '/docker';
+	$tags        = wp_cli_tests_docker_php_image_tags( $version, $dir );
+	$server_arch = wp_cli_tests_docker_server_arch();
 
 	$candidates = [ $tags['local'] ];
 	if ( null !== $tags['remote'] ) {
@@ -475,17 +514,16 @@ function wp_cli_tests_docker_php_image( $version, $docker_dir = null ) {
 	}
 
 	foreach ( $candidates as $candidate ) {
-		$inspect_output = [];
-		exec( 'docker image inspect ' . escapeshellarg( $candidate ) . ' > /dev/null 2>&1', $inspect_output, $inspect_code );
-		if ( 0 === $inspect_code ) {
+		if ( wp_cli_tests_docker_image_matches_arch( $candidate, $server_arch ) ) {
 			return $candidate;
 		}
 	}
 
 	if ( null !== $tags['remote'] ) {
-		$pull_output = [];
-		exec( 'docker pull -q ' . escapeshellarg( $tags['remote'] ) . ' > /dev/null 2>&1', $pull_output, $pull_code );
-		if ( 0 === $pull_code ) {
+		$platform_arg = null !== $server_arch ? ' --platform ' . escapeshellarg( "linux/{$server_arch}" ) : '';
+		$pull_output  = [];
+		exec( 'docker pull -q' . $platform_arg . ' ' . escapeshellarg( $tags['remote'] ) . ' > /dev/null 2>&1', $pull_output, $pull_code );
+		if ( 0 === $pull_code && wp_cli_tests_docker_image_matches_arch( $tags['remote'], $server_arch ) ) {
 			return $tags['remote'];
 		}
 	}
