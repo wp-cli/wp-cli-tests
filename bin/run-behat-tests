@@ -47,6 +47,10 @@ case "${WP_CLI_TEST_DOCKER-}" in
 		DOCKER="";;
 esac
 
+REQUESTED_DOCKER="${DOCKER}"
+INITIAL_DBTYPE="${WP_CLI_TEST_DBTYPE-}"
+DOCKER_DISABLED_IN_WRAPPER=""
+
 without_docker() {
 	if [ "${DOCKER}" = "force" ]; then
 		echo "Error: $1 Set WP_CLI_TEST_DOCKER to \"auto\" to run the scenarios without Docker in that case." >&2
@@ -54,6 +58,7 @@ without_docker() {
 	fi
 	echo "$1 Running the scenarios without Docker." >&2
 	DOCKER=""
+	DOCKER_DISABLED_IN_WRAPPER=1
 }
 
 case "$(uname -s)" in
@@ -409,6 +414,9 @@ PARALLEL="${WP_CLI_TEST_PARALLEL-}"
 for arg in "$@"; do
 	if { [ "$arg" = "--rerun" ] || [ "$arg" = "--rerun-only" ]; } && php -r 'exit( file_exists( rtrim( sys_get_temp_dir(), "/\\" ) . DIRECTORY_SEPARATOR . "wp-cli-test-parallel-failures.scenarios" ) ? 0 : 1 );'; then
 		if [ -n "${DOCKER_FALLBACK_ACTIVE}" ]; then
+			export WP_CLI_TEST_DOCKER_ORIGINAL_TAGS="${DOCKER_ORIGINAL_TAGS:---tags=}"
+		elif [ -n "${DOCKER_DISABLED_IN_WRAPPER}" ]; then
+			DOCKER_ORIGINAL_TAGS=$(WP_CLI_TEST_DOCKER="${REQUESTED_DOCKER}" WP_CLI_TEST_DBTYPE="${INITIAL_DBTYPE}" GITHUB_STEP_SUMMARY="" php "$WP_CLI_TESTS_ROOT"/utils/behat-tags.php 2>/dev/null || true)
 			export WP_CLI_TEST_DOCKER_ORIGINAL_TAGS="${DOCKER_ORIGINAL_TAGS:---tags=}"
 		else
 			unset WP_CLI_TEST_DOCKER_ORIGINAL_TAGS

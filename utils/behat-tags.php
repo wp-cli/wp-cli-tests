@@ -13,6 +13,46 @@
  *   vendor/bin/behat --format progress $BEHAT_TAGS
  */
 
+/**
+ * Recursively discover `.feature` files beneath `$features_folder`, skipping symlinked
+ * directories and vendor/VCS trees while preserving symlinked `.feature` files.
+ *
+ * @param string $features_folder Root directory to search.
+ * @return array<string> Sorted `.feature` file paths.
+ */
+function find_feature_files( $features_folder = 'features' ) {
+	$root = rtrim( (string) $features_folder, '/\\' );
+	if ( '' === $root || ! is_dir( $root ) ) {
+		return array();
+	}
+
+	$dir_iterator = new RecursiveDirectoryIterator( $root, FilesystemIterator::SKIP_DOTS );
+	$filter       = new RecursiveCallbackFilterIterator(
+		$dir_iterator,
+		static function ( SplFileInfo $current ) {
+			if ( $current->isDir() ) {
+				if ( $current->isLink() ) {
+					return false;
+				}
+				$name = $current->getFilename();
+				return ! in_array( $name, array( '.git', 'vendor', 'node_modules' ), true );
+			}
+			return $current->isFile() && '.feature' === substr( $current->getFilename(), -8 );
+		}
+	);
+
+	$files    = array();
+	$iterator = new RecursiveIteratorIterator( $filter );
+	foreach ( $iterator as $file ) {
+		/** @var SplFileInfo $file */
+		$files[] = $file->getPathname();
+	}
+
+	sort( $files );
+
+	return $files;
+}
+
 function version_tags(
 	$prefix,
 	$current,
@@ -24,7 +64,7 @@ function version_tags(
 	}
 
 	$existing_tags = array();
-	$feature_files = glob( $features_folder . DIRECTORY_SEPARATOR . '*.feature' );
+	$feature_files = find_feature_files( $features_folder );
 	if ( ! empty( $feature_files ) ) {
 		foreach ( $feature_files as $feature_file ) {
 			$contents = (string) file_get_contents( $feature_file );
@@ -151,7 +191,7 @@ function get_db_version() {
  * @return bool
  */
 function tag_in_use( $tag, $features_folder = 'features' ) {
-	$feature_files = glob( $features_folder . DIRECTORY_SEPARATOR . '*.feature' );
+	$feature_files = find_feature_files( $features_folder );
 
 	if ( empty( $feature_files ) ) {
 		return false;
@@ -291,11 +331,11 @@ switch ( $db_type ) {
 # Require PHP extension, eg 'imagick'.
 function extension_tags( $features_folder = 'features' ) {
 	$extension_tags = array();
-	$feature_files  = glob( $features_folder . DIRECTORY_SEPARATOR . '*.feature' );
+	$feature_files  = find_feature_files( $features_folder );
 	if ( ! empty( $feature_files ) ) {
 		foreach ( $feature_files as $feature_file ) {
 			$contents = (string) file_get_contents( $feature_file );
-			if ( preg_match_all( '/@require-extension-[A-Za-z_]*/', $contents, $matches ) ) {
+			if ( preg_match_all( '/@require-extension-[A-Za-z0-9_]+/', $contents, $matches ) ) {
 				$extension_tags = array_merge( $extension_tags, $matches[0] );
 			}
 		}
@@ -323,7 +363,7 @@ function extension_tags( $features_folder = 'features' ) {
  */
 function os_tags( $features_folder = 'features' ) {
 	$os_tags       = array();
-	$feature_files = glob( $features_folder . DIRECTORY_SEPARATOR . '*.feature' );
+	$feature_files = find_feature_files( $features_folder );
 	if ( ! empty( $feature_files ) ) {
 		foreach ( $feature_files as $feature_file ) {
 			$contents = (string) file_get_contents( $feature_file );
@@ -403,7 +443,7 @@ function command_available( $command ) {
 function environment_tags( $features_folder = 'features' ) {
 	$skip_tags = array();
 
-	$feature_files = glob( $features_folder . DIRECTORY_SEPARATOR . '*.feature' );
+	$feature_files = find_feature_files( $features_folder );
 	$contents      = '';
 	foreach ( $feature_files ? $feature_files : array() as $feature_file ) {
 		$contents .= (string) file_get_contents( $feature_file ) . "\n";
@@ -470,7 +510,7 @@ function warn_about_unknown_requirement_tags( $features_folder = 'features' ) {
  */
 function scenarios_with_tags( $features_folder = 'features' ) {
 	$scenarios     = array();
-	$feature_files = glob( $features_folder . DIRECTORY_SEPARATOR . '*.feature' );
+	$feature_files = find_feature_files( $features_folder );
 
 	foreach ( $feature_files ? $feature_files : array() as $feature_file ) {
 		$lines        = file( $feature_file, FILE_IGNORE_NEW_LINES );

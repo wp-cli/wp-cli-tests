@@ -1999,6 +1999,110 @@ GHERKIN;
 		$this->assertSame( [ $abs_docker ], $remaining );
 	}
 
+	public function test_unavailable_docker_daemon_with_mariadb_on_mysql_host_preserves_mariadb_failure(): void {
+		if ( DIRECTORY_SEPARATOR === '\\' ) {
+			$this->markTestSkipped( 'Docker runner fallback tests use POSIX shell scripts.' );
+		}
+
+		$this->init_temp_project( true );
+		file_put_contents(
+			$this->temp_dir . '/features/host-ok.feature',
+			"Feature: Host passing\n\n  Scenario: Passes on host\n    Given an empty directory\n"
+		);
+		file_put_contents(
+			$this->temp_dir . '/features/mariadb-only.feature',
+			"Feature: MariaDB only\n\n  @require-mariadb\n  Scenario: Needs MariaDB\n    Given an empty directory\n"
+		);
+
+		$bin_dir = $this->temp_dir . '/no-docker-bin';
+		mkdir( $bin_dir, 0777, true );
+		file_put_contents( $bin_dir . '/docker', "#!/bin/sh\nexit 1\n" );
+		chmod( $bin_dir . '/docker', 0755 );
+		$this->write_fake_mysql( $bin_dir, true );
+
+		$failures_file = $this->child_tmp_dir . '/wp-cli-test-parallel-failures.scenarios';
+		file_put_contents( $failures_file, "features/host-ok.feature:3\nfeatures/mariadb-only.feature:4\n" );
+
+		$res = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'    => 'auto',
+				'WP_CLI_TEST_DOCKER_DB' => 'mariadb:11',
+				'WP_CLI_TEST_PARALLEL'  => '2',
+				'WP_CLI_TEST_DBTYPE'    => 'mysql',
+			],
+			$bin_dir,
+			[ '--rerun' ]
+		);
+
+		$this->assertSame( 1, $res['exit_code'], $res['output'] );
+		$this->assertStringContainsString( 'Docker is not available.', $res['output'] );
+		$this->assertStringContainsString( 'could not be rerun on the host', $res['output'] );
+		$this->assertFileExists( $failures_file );
+		$remaining = array_values( array_filter( explode( "\n", (string) file_get_contents( $failures_file ) ) ) );
+		$this->assertSame( [ 'features/mariadb-only.feature:4' ], $remaining );
+	}
+
+	public function test_nested_docker_only_feature_retains_docker_under_auto(): void {
+		if ( DIRECTORY_SEPARATOR === '\\' ) {
+			$this->markTestSkipped( 'Docker runner fallback tests use POSIX shell scripts.' );
+		}
+
+		$this->init_temp_project( true );
+		mkdir( $this->temp_dir . '/features/nested', 0777, true );
+		file_put_contents(
+			$this->temp_dir . '/features/nested/docker-only.feature',
+			"Feature: Nested Docker only\n\n  @require-extension-nonexistent_ext_for_test\n  Scenario: Needs Docker extension\n    Given an empty directory\n"
+		);
+
+		$bin_dir = $this->write_fake_docker();
+
+		$result = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir
+		);
+
+		$this->assertStringNotContainsString( 'is below the Docker threshold', $result['output'] );
+		$this->assertStringContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
+	}
+
+	public function test_symlinked_relative_failure_path_preserves_rerun_cost_and_retains_docker(): void {
+		if ( DIRECTORY_SEPARATOR === '\\' ) {
+			$this->markTestSkipped( 'Symlink and Docker fallback tests require POSIX.' );
+		}
+
+		$this->init_temp_project( true );
+		mkdir( $this->temp_dir . '/shared', 0777, true );
+		$heavy_steps = implode( "\n    ", array_fill( 0, 25, 'Given a WP install with Composer' ) );
+		file_put_contents(
+			$this->temp_dir . '/shared/heavy.feature',
+			"Feature: Shared heavy symlink target\n\n  Scenario: Expensive rerun\n    {$heavy_steps}\n"
+		);
+		symlink( '../shared/heavy.feature', $this->temp_dir . '/features/heavy-link.feature' );
+
+		$bin_dir       = $this->write_fake_docker();
+		$failures_file = $this->child_tmp_dir . '/wp-cli-test-parallel-failures.scenarios';
+		// Behat records the symlink target's relative path rather than the symlink path under features/.
+		file_put_contents( $failures_file, "shared/heavy.feature:3\n" );
+
+		$result = $this->run_behat_runner(
+			[
+				'WP_CLI_TEST_DOCKER'   => 'auto',
+				'WP_CLI_TEST_PARALLEL' => '2',
+				'WP_CLI_TEST_DBTYPE'   => 'sqlite',
+			],
+			$bin_dir,
+			[ '--rerun' ]
+		);
+
+		// Cost is 25 * 50 = 1250 >= 1200, so Docker must NOT be skipped based on cost.
+		$this->assertStringNotContainsString( 'is below the Docker threshold', $result['output'] );
+		$this->assertStringContainsString( 'FAKE_DOCKER_BUILD', $result['output'] );
+	}
+
 	public function test_cost_model_weights_commands_not_docstring_lines(): void {
 		$big_stdout = "Then STDOUT should be:\n      \"\"\"\n"
 			. str_repeat( "      line of output\n", 40 )

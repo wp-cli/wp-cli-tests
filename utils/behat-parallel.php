@@ -709,28 +709,31 @@ function wp_cli_tests_path_aliases( $path ) {
 		$is_absolute = ( '' !== $normalized && '/' === $normalized[0] )
 			|| (bool) preg_match( '/^[A-Za-z]:\//', $normalized );
 
+		$abs_candidates = [];
 		if ( $is_absolute ) {
-			$candidates = [ $normalized ];
-			if ( false !== $resolved ) {
-				$candidates[] = str_replace( '\\', '/', $resolved );
-			}
-			foreach ( $candidates as $candidate ) {
-				foreach ( $prefixes as $prefix ) {
-					if ( 0 === strpos( $candidate, $prefix ) ) {
-						$rel       = substr( $candidate, strlen( $prefix ) );
-						$aliases[] = $rel;
-						if ( '\\' === DIRECTORY_SEPARATOR ) {
-							$aliases[] = str_replace( '/', '\\', $rel );
-						}
-					}
-				}
-			}
+			$abs_candidates[] = $normalized;
 		} else {
 			foreach ( $prefixes as $prefix ) {
 				$abs       = $prefix . $normalized;
 				$aliases[] = $abs;
 				if ( '\\' === DIRECTORY_SEPARATOR ) {
 					$aliases[] = str_replace( '/', '\\', $abs );
+				}
+			}
+		}
+
+		if ( false !== $resolved ) {
+			$abs_candidates[] = str_replace( '\\', '/', $resolved );
+		}
+
+		foreach ( array_unique( $abs_candidates ) as $candidate ) {
+			foreach ( $prefixes as $prefix ) {
+				if ( 0 === strpos( $candidate, $prefix ) ) {
+					$rel       = substr( $candidate, strlen( $prefix ) );
+					$aliases[] = $rel;
+					if ( '\\' === DIRECTORY_SEPARATOR ) {
+						$aliases[] = str_replace( '/', '\\', $rel );
+					}
 				}
 			}
 		}
@@ -746,6 +749,37 @@ function wp_cli_tests_path_aliases( $path ) {
 			)
 		)
 	);
+}
+
+/**
+ * Look up a `file:line` path in a map keyed by feature path aliases.
+ *
+ * Resolves relative, absolute, symlinked, and platform-separator aliases when an exact
+ * key match is not present.
+ *
+ * @template T
+ * @param array<string, T> $map
+ * @param string           $path
+ * @return T|null
+ */
+function wp_cli_tests_lookup_path_map( array $map, $path ) {
+	if ( array_key_exists( $path, $map ) ) {
+		return $map[ $path ];
+	}
+
+	$pos = strrpos( (string) $path, ':' );
+	if ( false !== $pos ) {
+		$file = substr( (string) $path, 0, $pos );
+		$line = substr( (string) $path, $pos + 1 );
+		foreach ( wp_cli_tests_path_aliases( $file ) as $alias ) {
+			$candidate = $alias . ':' . $line;
+			if ( array_key_exists( $candidate, $map ) ) {
+				return $map[ $candidate ];
+			}
+		}
+	}
+
+	return null;
 }
 
 /**
@@ -842,31 +876,13 @@ function wp_cli_tests_find_host_excluded_paths( array $selected_paths, $features
 		wp_cli_tests_extract_tag_filters( $behat_args, $user_args, false )
 	);
 
-	$lookup = static function ( array $map, $path ) {
-		if ( isset( $map[ $path ] ) ) {
-			return $map[ $path ];
-		}
-		$pos = strrpos( (string) $path, ':' );
-		if ( false !== $pos ) {
-			$file = substr( (string) $path, 0, $pos );
-			$line = substr( (string) $path, $pos + 1 );
-			foreach ( wp_cli_tests_path_aliases( $file ) as $alias ) {
-				$candidate = $alias . ':' . $line;
-				if ( isset( $map[ $candidate ] ) ) {
-					return $map[ $candidate ];
-				}
-			}
-		}
-		return null;
-	};
-
 	$excluded = [];
 	foreach ( $selected_paths as $path ) {
-		$docker_match = $lookup( $docker_paths, $path );
+		$docker_match = wp_cli_tests_lookup_path_map( $docker_paths, $path );
 		if ( null === $docker_match ) {
 			continue;
 		}
-		$host_match = $lookup( $host_paths, $path );
+		$host_match = wp_cli_tests_lookup_path_map( $host_paths, $path );
 		if ( null === $host_match ) {
 			$excluded[] = $path;
 			continue;
@@ -2553,9 +2569,10 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 				: [];
 			$scenarios    = array_map(
 				static function ( $path ) use ( $cost_by_path ) {
+					$matched_cost = wp_cli_tests_lookup_path_map( $cost_by_path, $path );
 					return [
 						'path'   => $path,
-						'cost'   => isset( $cost_by_path[ $path ] ) ? $cost_by_path[ $path ] : 1,
+						'cost'   => null !== $matched_cost ? (int) $matched_cost : 1,
 						'shared' => false,
 					];
 				},
