@@ -12,6 +12,7 @@ use Behat\Gherkin\Node\TableNode;
 use Closure;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionClass;
+use RuntimeException;
 use WP_CLI\Tests\Context\FeatureContext;
 use WP_CLI\Tests\TestCase;
 use WP_CLI\Utils;
@@ -90,6 +91,18 @@ class TestCoreSymlinkAndOpcache extends TestCase {
 		$diff_copy( $upd_dir, $src_dir, $cop_dir );
 	}
 
+	private static function write_file_atomically( string $path, string $content ): bool {
+		$write = Closure::bind(
+			static function ( string $file_path, string $file_content ): bool {
+				return FeatureContext::write_file_atomically( $file_path, $file_content );
+			},
+			null,
+			FeatureContext::class
+		);
+
+		return $write( $path, $content );
+	}
+
 	public function test_remove_dir_unlinks_directory_symlink_without_touching_target(): void {
 		if ( Utils\is_windows() ) {
 			$this->markTestSkipped( 'Symlink tests require elevated privileges on Windows.' );
@@ -131,6 +144,129 @@ class TestCoreSymlinkAndOpcache extends TestCase {
 		$this->assertFalse( is_link( $link_path ) );
 		$this->assertDirectoryExists( $target_dir );
 		$this->assertSame( 'preserved', file_get_contents( $target_dir . '/keep.txt' ) );
+	}
+
+	public function test_remove_dir_refuses_to_delete_through_symlinked_cache_ancestor(): void {
+		if ( Utils\is_windows() ) {
+			$this->markTestSkipped( 'Symlink tests require elevated privileges on Windows.' );
+		}
+
+		$cache_dir = $this->temp_dir . '/wp-cli-test-core-download-cache-6.8';
+		mkdir( $cache_dir . '/wp-includes/blocks', 0777, true );
+		file_put_contents( $cache_dir . '/wp-includes/blocks/file.txt', 'must-stay-intact' );
+
+		$run_dir = $this->temp_dir . '/run';
+		mkdir( $run_dir, 0777, true );
+		symlink( $cache_dir . '/wp-includes', $run_dir . '/wp-includes' );
+
+		try {
+			FeatureContext::remove_dir( $run_dir . '/wp-includes/blocks' );
+			$this->fail( 'Expected RuntimeException when deleting through a symlinked cache ancestor.' );
+		} catch ( RuntimeException $exception ) {
+			$this->assertStringContainsString( 'Refusing to remove directory', $exception->getMessage() );
+		}
+
+		$this->assertFileExists( $cache_dir . '/wp-includes/blocks/file.txt' );
+		$this->assertSame( 'must-stay-intact', file_get_contents( $cache_dir . '/wp-includes/blocks/file.txt' ) );
+
+		// Removing the cache directory directly (as extract_wp_zip() does) must still work.
+		FeatureContext::remove_dir( $cache_dir );
+		$this->assertDirectoryDoesNotExist( $cache_dir );
+	}
+
+	public function test_remove_dir_refuses_to_escape_active_run_dir_through_symlinked_ancestor(): void {
+		if ( Utils\is_windows() ) {
+			$this->markTestSkipped( 'Symlink tests require elevated privileges on Windows.' );
+		}
+
+		$outside_dir = $this->temp_dir . '/outside-target';
+		mkdir( $outside_dir . '/blocks', 0777, true );
+		file_put_contents( $outside_dir . '/blocks/file.txt', 'outside-intact' );
+
+		$run_dir = $this->temp_dir . '/active-run';
+		mkdir( $run_dir, 0777, true );
+		symlink( $outside_dir, $run_dir . '/wp-includes' );
+
+		$set_run_dir = Closure::bind(
+			static function ( ?string $dir ): ?string {
+				$previous                = FeatureContext::$run_dir;
+				FeatureContext::$run_dir = $dir;
+				return $previous;
+			},
+			null,
+			FeatureContext::class
+		);
+
+		$previous_run_dir = $set_run_dir( $run_dir );
+
+		try {
+			FeatureContext::remove_dir( $run_dir . '/wp-includes/blocks' );
+			$this->fail( 'Expected RuntimeException when deleting outside active run_dir via symlinked ancestor.' );
+		} catch ( RuntimeException $exception ) {
+			$this->assertStringContainsString( 'outside the run directory', $exception->getMessage() );
+		} finally {
+			$set_run_dir( $previous_run_dir );
+		}
+
+		$this->assertFileExists( $outside_dir . '/blocks/file.txt' );
+		$this->assertSame( 'outside-intact', file_get_contents( $outside_dir . '/blocks/file.txt' ) );
+	}
+
+	public function test_full_copy_fallback_detaches_existing_symlinks_without_mutating_earlier_cache(): void {
+		if ( Utils\is_windows() ) {
+			$this->markTestSkipped( 'Symlink tests require elevated privileges on Windows.' );
+		}
+
+		$cache_v1 = $this->temp_dir . '/cache-v1';
+		mkdir( $cache_v1 . '/wp-includes', 0777, true );
+		mkdir( $cache_v1 . '/wp-admin/includes', 0777, true );
+		file_put_contents( $cache_v1 . '/wp-includes/version.php', '<?php $wp_version = "6.7";' );
+		file_put_contents( $cache_v1 . '/wp-admin/includes/file.php', '<?php // v1 admin' );
+
+		$cache_v2 = $this->temp_dir . '/cache-v2';
+		mkdir( $cache_v2 . '/wp-includes', 0777, true );
+		mkdir( $cache_v2 . '/wp-admin/includes', 0777, true );
+		file_put_contents( $cache_v2 . '/wp-includes/version.php', '<?php $wp_version = "6.8";' );
+		file_put_contents( $cache_v2 . '/wp-admin/includes/file.php', '<?php // v2 admin' );
+
+		$dest = $this->temp_dir . '/run-overwrite';
+		mkdir( $dest, 0777, true );
+
+		// Step 1: symlinked install pointing at v1.
+		self::copy_wp_core( $cache_v1, $dest, true );
+		$this->assertTrue( is_link( $dest . '/wp-includes' ) );
+		$this->assertTrue( is_link( $dest . '/wp-admin/includes' ) );
+
+		// Step 2: full-copy fallback of v2 into the same destination.
+		self::copy_wp_core( $cache_v2, $dest, false );
+
+		$this->assertFalse( is_link( $dest . '/wp-includes' ) );
+		$this->assertFalse( is_link( $dest . '/wp-admin/includes' ) );
+		$this->assertSame( '<?php $wp_version = "6.8";', file_get_contents( $dest . '/wp-includes/version.php' ) );
+		$this->assertSame( '<?php // v2 admin', file_get_contents( $dest . '/wp-admin/includes/file.php' ) );
+
+		// Earlier v1 cache must remain completely untouched.
+		$this->assertSame( '<?php $wp_version = "6.7";', file_get_contents( $cache_v1 . '/wp-includes/version.php' ) );
+		$this->assertSame( '<?php // v1 admin', file_get_contents( $cache_v1 . '/wp-admin/includes/file.php' ) );
+	}
+
+	public function test_write_file_atomically_returns_false_when_target_is_not_writable(): void {
+		$missing_parent = $this->temp_dir . '/does-not-exist/opcache-blacklist.txt';
+		$this->assertFalse( self::write_file_atomically( $missing_parent, "/tmp/wp-cli-test-run-\n" ) );
+		$this->assertFileDoesNotExist( $missing_parent );
+
+		if ( ! Utils\is_windows() && ( ! function_exists( 'posix_geteuid' ) || 0 !== posix_geteuid() ) ) {
+			$readonly_dir = $this->temp_dir . '/readonly';
+			mkdir( $readonly_dir, 0555, true );
+
+			try {
+				$target = $readonly_dir . '/opcache-blacklist.txt';
+				$this->assertFalse( self::write_file_atomically( $target, "/tmp/wp-cli-test-run-\n" ) );
+				$this->assertFileDoesNotExist( $target );
+			} finally {
+				chmod( $readonly_dir, 0755 );
+			}
+		}
 	}
 
 	public function test_copy_wp_core_symlinks_read_only_dirs_and_diff_copy_skips_them(): void {
@@ -252,73 +388,91 @@ class TestCoreSymlinkAndOpcache extends TestCase {
 	 */
 	public static function data_modifying_scenarios(): array {
 		return [
-			'wp-includes path in step' => [
+			'wp-includes path in step'              => [
 				[
 					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
 					new StepNode( 'And', 'a wp-includes/custom.php file:', [ new PyStringNode( [ '<?php // custom' ], 3 ) ], 3, 'And' ),
 				],
 			],
-			'wp-admin path in step'    => [
+			'wp-admin path in step'                 => [
 				[
 					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
 					new StepNode( 'When', 'I run `rm wp-admin/install.php`', [], 3, 'When' ),
 				],
 			],
-			'wp-includes in PyString'  => [
+			'wp-includes in PyString'               => [
 				[
 					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
 					new StepNode( 'And', 'a script.php file:', [ new PyStringNode( [ '<?php unlink( "wp-includes/version.php" );' ], 3 ) ], 3, 'And' ),
 				],
 			],
-			'WPINC in PyString'        => [
+			'WPINC in PyString'                     => [
 				[
 					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
 					new StepNode( 'And', 'a script.php file:', [ new PyStringNode( [ '<?php unlink( ABSPATH . WPINC . "/version.php" );' ], 3 ) ], 3, 'And' ),
 				],
 			],
-			'core update in TableNode' => [
+			'BLOCKS_PATH in PyString'               => [
+				[
+					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
+					new StepNode( 'And', 'a script.php file:', [ new PyStringNode( [ '<?php echo BLOCKS_PATH;' ], 3 ) ], 3, 'And' ),
+				],
+			],
+			'core update in TableNode'              => [
 				[
 					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
 					new StepNode( 'And', 'these setup commands:', [ new TableNode( [ [ 'command', 'save' ], [ 'wp core update', '' ] ] ) ], 3, 'And' ),
 				],
 			],
-			'wp core download'         => [
+			'wp core upgrade alias'                 => [
+				[
+					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
+					new StepNode( 'When', 'I run `wp core upgrade`', [], 3, 'When' ),
+				],
+			],
+			'wp core update with intervening flags' => [
+				[
+					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
+					new StepNode( 'When', 'I run `wp --allow-root core --path=foo update`', [], 3, 'When' ),
+				],
+			],
+			'wp core download'                      => [
 				[
 					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
 					new StepNode( 'When', 'I run `wp core download --force`', [], 3, 'When' ),
 				],
 			],
-			'wp core verify-checksums' => [
+			'wp core verify-checksums'              => [
 				[
 					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
 					new StepNode( 'When', 'I run `wp core verify-checksums`', [], 3, 'When' ),
 				],
 			],
-			'wp core is-installed'     => [
+			'wp core is-installed'                  => [
 				[
 					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
 					new StepNode( 'When', 'I run `wp core is-installed`', [], 3, 'When' ),
 				],
 			],
-			'wp checksum core'         => [
+			'wp checksum core'                      => [
 				[
 					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
 					new StepNode( 'When', 'I run `wp checksum core`', [], 3, 'When' ),
 				],
 			],
-			'wp language core'         => [
+			'wp language core'                      => [
 				[
 					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
 					new StepNode( 'When', 'I run `wp language core install de_DE`', [], 3, 'When' ),
 				],
 			],
-			'wp i18n make-pot'         => [
+			'wp i18n make-pot'                      => [
 				[
 					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
 					new StepNode( 'When', 'I run `wp i18n make-pot . out.pot`', [], 3, 'When' ),
 				],
 			],
-			'wp dist-archive'          => [
+			'wp dist-archive'                       => [
 				[
 					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
 					new StepNode( 'When', 'I run `wp dist-archive .`', [], 3, 'When' ),

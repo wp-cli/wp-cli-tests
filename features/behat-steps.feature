@@ -359,12 +359,26 @@ Feature: Test that WP-CLI Behat steps work as expected
     And the return code should be 0
 
   @skip-windows
-  Scenario: WP installation symlinks read-only core directories
+  Scenario: WP installation symlinks read-only core directories unless full copy is requested
     Given a WP installation
-    When I run `wp eval 'echo ( is_link( ABSPATH . "wp-" . "includes" ) ? "inc-link" : "inc-dir" ) . "|" . ( is_link( ABSPATH . "wp-" . "admin/includes" ) ? "admin-link" : "admin-dir" );'`
+    And a check-core-layout.php file:
+      """
+      <?php
+      $copy_core   = getenv( 'WP_CLI_TEST_COPY_CORE' );
+      $expect_copy = false !== $copy_core && '' !== $copy_core && ! in_array( strtolower( $copy_core ), [ '0', 'false', 'no', 'off' ], true );
+      $prefix      = 'wp-';
+      $inc_dir     = ABSPATH . "{$prefix}includes";
+      $admin_dir   = ABSPATH . "{$prefix}admin/includes";
+      if ( $expect_copy ) {
+          echo ( is_dir( $inc_dir ) && ! is_link( $inc_dir ) && is_dir( $admin_dir ) && ! is_link( $admin_dir ) ) ? 'ok' : 'unexpected-link';
+      } else {
+          echo ( is_link( $inc_dir ) && is_link( $admin_dir ) ) ? 'ok' : 'unexpected-dir';
+      }
+      """
+    When I run `wp eval-file check-core-layout.php`
     Then STDOUT should be:
       """
-      inc-link|admin-link
+      ok
       """
 
   Scenario: Modifying a file in wp-includes does not mutate the core download cache
