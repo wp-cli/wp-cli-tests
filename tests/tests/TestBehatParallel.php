@@ -6,11 +6,10 @@ use WP_CLI\Tests\TestCase;
 use WP_CLI\Utils;
 
 /**
- * Splitting the scenarios across machines through WP_CLI_TEST_SHARD.
+ * Parallel workers and sharding in utils/behat-parallel.php.
  *
  * The runner is exercised the way run-behat-tests uses it, over feature files in a temporary
- * project. With a single worker, it writes the scenarios of the shard to a list that it hands
- * to Behat, which is what these tests look at. Behat itself runs with --dry-run.
+ * project. Behat itself runs with --dry-run.
  */
 class TestBehatParallel extends TestCase {
 
@@ -19,22 +18,10 @@ class TestBehatParallel extends TestCase {
 	 */
 	private $temp_dir;
 
-	protected function set_up(): void {
-		parent::set_up();
+	public static function set_up_before_class(): void {
+		parent::set_up_before_class();
 
-		if ( DIRECTORY_SEPARATOR === '\\' ) {
-			$this->markTestSkipped( 'The runner does not split the scenarios on Windows.' );
-		}
-
-		$this->temp_dir = Utils\get_temp_dir() . uniqid( 'wp-cli-test-behat-parallel-', true );
-		mkdir( $this->temp_dir . '/features', 0777, true );
-		file_put_contents( $this->temp_dir . '/behat.yml', "default:\n  suites:\n    default:\n      contexts: []\n" );
-
-		// The runner loads the Gherkin parser and Behat from the project it runs in.
-		$vendor = dirname( dirname( __DIR__ ) ) . '/vendor';
-		if ( ! @symlink( $vendor, $this->temp_dir . '/vendor' ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Skipped below.
-			$this->markTestSkipped( 'The vendor directory cannot be linked into the temporary project.' );
-		}
+		require_once dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
 	}
 
 	protected function tear_down(): void {
@@ -43,16 +30,106 @@ class TestBehatParallel extends TestCase {
 			return;
 		}
 
-		if ( is_link( $this->temp_dir . '/vendor' ) ) {
-			unlink( $this->temp_dir . '/vendor' );
+		$vendor_link = $this->temp_dir . DIRECTORY_SEPARATOR . 'vendor';
+		if ( is_link( $vendor_link ) ) {
+			if ( DIRECTORY_SEPARATOR === '\\' && is_dir( $vendor_link ) ) {
+				rmdir( $vendor_link );
+			} else {
+				unlink( $vendor_link );
+			}
 		}
 		$this->remove_dir( $this->get_base_dir() );
 		$this->remove_dir( $this->temp_dir );
+		$this->temp_dir = null;
 
 		parent::tear_down();
 	}
 
+	public function test_null_device_matches_platform(): void {
+		$this->assertSame( 'NUL', wp_cli_tests_null_device( true ) );
+		$this->assertSame( '/dev/null', wp_cli_tests_null_device( false ) );
+		$this->assertSame( DIRECTORY_SEPARATOR === '\\' ? 'NUL' : '/dev/null', wp_cli_tests_null_device() );
+	}
+
+	public function test_worker_env_sets_temp_vars_and_deduplicates_on_windows(): void {
+		$base_env = [
+			'Temp'               => 'D:\\Temp',
+			'Tmp'                => 'D:\\Temp',
+			'TMPDIR'             => '/tmp',
+			'wp_cli_test_dbname' => 'wp_cli_test',
+			'SystemRoot'         => 'C:\\Windows',
+		];
+
+		$worker0 = wp_cli_tests_worker_env( $base_env, 0, 'D:\\Temp\\base', 'wp_cli_test', [ 2, 4 ], true );
+		$this->assertSame( 'shard-2-worker-0', $worker0['WP_CLI_TEST_COVERAGE_ID'] );
+		$this->assertSame( 'D:\\Temp', $worker0['Temp'] );
+		$this->assertSame( 'D:\\Temp', $worker0['Tmp'] );
+		$this->assertSame( '/tmp', $worker0['TMPDIR'] );
+		$this->assertSame( 'wp_cli_test', $worker0['wp_cli_test_dbname'] );
+
+		$worker1_win = wp_cli_tests_worker_env( $base_env, 1, 'D:\\Temp\\base\\', 'wp_cli_test', null, true );
+		$this->assertSame( 'worker-1', $worker1_win['WP_CLI_TEST_COVERAGE_ID'] );
+		$this->assertSame( 'D:\\Temp\\base\\worker-1', $worker1_win['TMPDIR'] );
+		$this->assertSame( 'D:\\Temp\\base\\worker-1', $worker1_win['TEMP'] );
+		$this->assertSame( 'D:\\Temp\\base\\worker-1', $worker1_win['TMP'] );
+		$this->assertSame( 'wp_cli_test_1', $worker1_win['WP_CLI_TEST_DBNAME'] );
+		$this->assertSame( 'C:\\Windows', $worker1_win['SystemRoot'] );
+		$this->assertArrayNotHasKey( 'Temp', $worker1_win );
+		$this->assertArrayNotHasKey( 'Tmp', $worker1_win );
+		$this->assertArrayNotHasKey( 'wp_cli_test_dbname', $worker1_win );
+
+		$worker2_unix = wp_cli_tests_worker_env( [ 'TMPDIR' => '/tmp' ], 2, '/tmp/base/', 'wp_cli_test', null, false );
+		$this->assertSame( 'worker-2', $worker2_unix['WP_CLI_TEST_COVERAGE_ID'] );
+		$this->assertSame( '/tmp/base/worker-2', $worker2_unix['TMPDIR'] );
+		$this->assertSame( '/tmp/base/worker-2', $worker2_unix['TEMP'] );
+		$this->assertSame( '/tmp/base/worker-2', $worker2_unix['TMP'] );
+		$this->assertSame( 'wp_cli_test_2', $worker2_unix['WP_CLI_TEST_DBNAME'] );
+	}
+
+	public function test_should_run_directly_allows_parallel_and_sharded_runs(): void {
+		$this->assertFalse( wp_cli_tests_should_run_directly( 4, false, null, false, null ) );
+		$this->assertFalse( wp_cli_tests_should_run_directly( 1, false, [ 1, 2 ], false, null ) );
+		$this->assertFalse( wp_cli_tests_should_run_directly( 1, true, null, true, null ) );
+		$this->assertTrue( wp_cli_tests_should_run_directly( 1, false, null, false, null ) );
+		$this->assertTrue( wp_cli_tests_should_run_directly( 4, false, null, true, null ) );
+	}
+
+	public function test_parallel_workers_run_every_scenario_once(): void {
+		$this->set_up_temp_project();
+		$expected = $this->write_features();
+
+		$result = $this->run_runner( 2 );
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+		$this->assertStringContainsString( sprintf( 'Running %d scenarios in 2 parallel workers.', count( $expected ) ), $result['output'] );
+		$this->assertStringContainsString( '--- Worker 0', $result['output'] );
+		$this->assertStringContainsString( '--- Worker 1', $result['output'] );
+
+		$worker0 = $this->get_scenario_list( 'worker-0.scenarios' );
+		$worker1 = $this->get_scenario_list( 'worker-1.scenarios' );
+
+		$this->assertNotEmpty( $worker0 );
+		$this->assertNotEmpty( $worker1 );
+		$this->assertDirectoryExists( $this->get_base_dir() . DIRECTORY_SEPARATOR . 'worker-1' );
+
+		// Shared-resource scenario (PHP built-in web server in a.feature) must stay on worker 0.
+		$server_path = null;
+		foreach ( (array) file( $this->temp_dir . '/features/a.feature' ) as $number => $line ) {
+			if ( false !== strpos( (string) $line, 'Scenario: Server' ) ) {
+				$server_path = 'features/a.feature:' . ( $number + 1 );
+				break;
+			}
+		}
+		$this->assertNotNull( $server_path );
+		$this->assertContains( $server_path, $worker0 );
+		$this->assertNotContains( $server_path, $worker1 );
+
+		$combined = array_merge( $worker0, $worker1 );
+		sort( $combined );
+		$this->assertSame( $expected, $combined );
+	}
+
 	public function test_shards_run_every_scenario_once(): void {
+		$this->set_up_temp_project();
 		$expected = $this->write_features();
 
 		$picked = [];
@@ -72,6 +149,7 @@ class TestBehatParallel extends TestCase {
 	}
 
 	public function test_shards_are_balanced_by_cost(): void {
+		$this->set_up_temp_project();
 		$this->write_feature(
 			'install.feature',
 			[
@@ -103,6 +181,7 @@ class TestBehatParallel extends TestCase {
 	}
 
 	public function test_shard_without_scenarios_succeeds(): void {
+		$this->set_up_temp_project();
 		$this->write_feature( 'only.feature', [ 'The only one' => [ 'Given an empty directory' ] ] );
 
 		$result = $this->run_shard( '2/2' );
@@ -113,6 +192,7 @@ class TestBehatParallel extends TestCase {
 	}
 
 	public function test_invalid_shard_runs_all_scenarios(): void {
+		$this->set_up_temp_project();
 		$this->write_features();
 
 		$result = $this->run_shard( '3/2' );
@@ -122,6 +202,7 @@ class TestBehatParallel extends TestCase {
 	}
 
 	public function test_selected_scenarios_ignore_the_shard(): void {
+		$this->set_up_temp_project();
 		$this->write_features();
 
 		$result = $this->run_shard( '1/3', [ 'features/a.feature' ] );
@@ -191,6 +272,21 @@ class TestBehatParallel extends TestCase {
 	}
 
 	/**
+	 * Create a temporary project directory with a linked vendor directory.
+	 */
+	private function set_up_temp_project(): void {
+		$this->temp_dir = Utils\get_temp_dir() . uniqid( 'wp-cli-test-behat-parallel-', true );
+		mkdir( $this->temp_dir . '/features', 0777, true );
+		file_put_contents( $this->temp_dir . '/behat.yml', "default:\n  suites:\n    default:\n      contexts: []\n" );
+
+		// The runner loads the Gherkin parser and Behat from the project it runs in.
+		$vendor = dirname( dirname( __DIR__ ) ) . '/vendor';
+		if ( ! @symlink( $vendor, $this->temp_dir . DIRECTORY_SEPARATOR . 'vendor' ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Skipped below.
+			$this->markTestSkipped( 'The vendor directory cannot be linked into the temporary project.' );
+		}
+	}
+
+	/**
 	 * Run the runner with a single worker, as run-behat-tests does for a shard.
 	 *
 	 * @param string   $shard     Value of WP_CLI_TEST_SHARD.
@@ -198,16 +294,29 @@ class TestBehatParallel extends TestCase {
 	 * @return array{output: string, exit_code: int}
 	 */
 	private function run_shard( $shard, array $user_args = [] ): array {
+		return $this->run_runner( 1, $user_args, [ 'WP_CLI_TEST_SHARD' => $shard ] );
+	}
+
+	/**
+	 * Run utils/behat-parallel.php in the temporary project with --dry-run.
+	 *
+	 * @param int                   $workers   Number of parallel workers.
+	 * @param string[]              $user_args Arguments passed to run-behat-tests.
+	 * @param array<string, string> $extra_env Additional environment variables.
+	 * @return array{output: string, exit_code: int}
+	 */
+	private function run_runner( int $workers, array $user_args = [], array $extra_env = [] ): array {
 		$script  = dirname( dirname( __DIR__ ) ) . '/utils/behat-parallel.php';
-		$command = array_merge( [ PHP_BINARY, $script, '1', '--dry-run', '--format=progress', '--' ], $user_args );
+		$command = array_merge( [ PHP_BINARY, $script, (string) $workers, '--dry-run', '--format=progress', '--' ], $user_args );
 
 		$env = array_merge(
 			getenv(),
 			[
-				'WP_CLI_TEST_SHARD'     => $shard,
+				'WP_CLI_TEST_SHARD'     => '',
 				'WP_CLI_TEST_DOCKER'    => '0',
 				'BEHAT_FEATURES_FOLDER' => 'features',
-			]
+			],
+			$extra_env
 		);
 		unset( $env['WP_CLI_TEST_COVERAGE'], $env['BEHAT_PARAMS'] );
 
@@ -252,7 +361,17 @@ class TestBehatParallel extends TestCase {
 	 * @return string[]
 	 */
 	private function get_shard_scenarios(): array {
-		$list = $this->get_base_dir() . '/shard.scenarios';
+		return $this->get_scenario_list( 'shard.scenarios' );
+	}
+
+	/**
+	 * Read a scenario list file from the runner's state directory.
+	 *
+	 * @param string $filename File name within the runner's state directory.
+	 * @return string[]
+	 */
+	private function get_scenario_list( string $filename ): array {
+		$list = $this->get_base_dir() . DIRECTORY_SEPARATOR . $filename;
 		$this->assertFileExists( $list );
 
 		return array_values( array_filter( explode( "\n", (string) file_get_contents( $list ) ) ) );
@@ -262,7 +381,7 @@ class TestBehatParallel extends TestCase {
 	 * Directory the runner keeps its state in, which depends on the project directory.
 	 */
 	private function get_base_dir(): string {
-		return sys_get_temp_dir() . '/wp-cli-test-parallel-' . substr( md5( (string) realpath( $this->temp_dir ) ), 0, 8 );
+		return rtrim( sys_get_temp_dir(), '/\\' ) . DIRECTORY_SEPARATOR . 'wp-cli-test-parallel-' . substr( md5( (string) realpath( $this->temp_dir ) ), 0, 8 );
 	}
 
 	private function remove_dir( string $dir ): void {

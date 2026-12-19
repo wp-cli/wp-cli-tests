@@ -1260,6 +1260,18 @@ PHP;
 	#[AfterScenario]
 	public function afterScenario( AfterScenarioScope $scope ): void {
 
+		// Remove any background processes before removing RUN_DIR, since on Windows
+		// a running process with its working directory inside RUN_DIR prevents deletion.
+		foreach ( $this->running_procs as $proc ) {
+			$status = proc_get_status( $proc );
+			self::terminate_proc( $status['pid'] );
+		}
+		$this->running_procs = [];
+
+		// Clean up temporary files created for background processes on Windows.
+		$this->cleanup_temp_files( ...$this->temp_files );
+		$this->temp_files = [];
+
 		if ( self::$run_dir ) {
 			// Remove altered WP install, unless there's an error (and we are not on CI).
 			$is_ci    = getenv( 'CI' );
@@ -1286,16 +1298,6 @@ PHP;
 		if ( isset( $env['HOME'] ) && file_exists( "{$env['HOME']}/.wp-cli/config.yml" ) ) {
 			unlink( "{$env['HOME']}/.wp-cli/config.yml" );
 		}
-
-		// Remove any background processes.
-		foreach ( $this->running_procs as $proc ) {
-			$status = proc_get_status( $proc );
-			self::terminate_proc( $status['pid'] );
-		}
-
-		// Clean up temporary files created for background processes on Windows.
-		$this->cleanup_temp_files( ...$this->temp_files );
-		$this->temp_files = [];
 
 		if ( self::$log_run_times ) {
 			self::log_run_times_after_scenario( $scope );
@@ -2143,7 +2145,17 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 	 * @param string $dir
 	 */
 	private static function remove_dir_in_background( $dir ): void {
-		if ( Utils\is_windows() || ! is_dir( $dir ) ) {
+		if ( ! is_dir( $dir ) ) {
+			return;
+		}
+
+		if ( Utils\is_windows() ) {
+			$win_dir = str_replace( '/', '\\', rtrim( Path::normalize( $dir ), '/\\' ) );
+			$handle  = popen( 'start /B "" cmd /c rmdir /s /q ' . escapeshellarg( $win_dir ) . ' < NUL > NUL 2>&1', 'r' );
+			if ( false !== $handle ) {
+				pclose( $handle );
+				return;
+			}
 			self::remove_dir( $dir );
 			return;
 		}
