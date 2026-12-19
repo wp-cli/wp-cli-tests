@@ -648,9 +648,12 @@ class TestExtractFeaturePhp extends FeatureFilesTestCase {
 		$stale_path = $this->target_dir . '/stale.feature_L1_E2_HASPHP.php';
 
 		file_put_contents( $upper_path, "<?php\n\$a = 1;\n" );
-		// Simulate a case-only rename on a case-insensitive filesystem by linking
-		// both spellings to the same inode.
-		link( $upper_path, $lower_path );
+		// On case-sensitive filesystems, simulate a case-only rename by linking
+		// both spellings to the same inode; on case-insensitive filesystems, the
+		// lowercase path already resolves to the existing file.
+		if ( ! file_exists( $lower_path ) ) {
+			$this->assertTrue( link( $upper_path, $lower_path ) );
+		}
 		file_put_contents( $alias_path, "<?php\n\$b = 2;\n" );
 		file_put_contents( $stale_path, "<?php\n\$c = 3;\n" );
 

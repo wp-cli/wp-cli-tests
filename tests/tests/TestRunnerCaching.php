@@ -547,6 +547,114 @@ PHP;
 		$this->assertSame( 1, $result['exit_code'], $result['output'] );
 		$this->assertStringContainsString( 'Fatal error: simulated batch1 crash', $result['output'] );
 		$this->assertStringContainsString( 'PHPStan batch "batch1" did not produce any JSON output.', $result['output'] );
+		$this->assertStringNotContainsString( '[OK]', $result['output'] );
+	}
+
+	public function test_concurrent_stale_lock_reclamation_grants_persistent_cache_to_only_one_runner(): void {
+		if ( ! function_exists( 'posix_kill' ) ) {
+			$this->markTestSkipped( 'ext-posix is required to verify stale-lock reclamation.' );
+		}
+
+		touch( $this->project_dir . '/phpstan-feature-files.neon.dist' );
+		mkdir( $this->project_dir . '/features' );
+		file_put_contents(
+			$this->project_dir . '/features/example.feature',
+			"Feature: Example\n"
+			. "  Scenario: One block\n"
+			. "    Given a test.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$x = 1;\n"
+			. "      \"\"\"\n"
+		);
+
+		$cache_root = $this->expected_cache_root();
+		mkdir( $cache_root, 0700, true );
+		$uid          = function_exists( 'posix_geteuid' ) ? (string) posix_geteuid() : '0';
+		$project_path = (string) realpath( $this->project_dir );
+		$hash         = substr( md5( "{$uid}:{$project_path}" ), 0, 12 );
+		$lock_dir     = "{$cache_root}/phpstan-features-{$hash}.lock";
+		mkdir( $lock_dir, 0700, true );
+		// Use a guaranteed-dead PID.
+		$dead_pid = 999999;
+		while ( posix_kill( $dead_pid, 0 ) ) {
+			++$dead_pid;
+		}
+		file_put_contents( "{$lock_dir}/pid", "{$dead_pid}\n" );
+
+		$log_file     = $this->temp_dir . '/phpstan-configs.log';
+		$log_file_php = "'" . str_replace( [ '\\', "'" ], [ '\\\\', "\\'" ], $log_file ) . "'";
+		$stub         = <<<PHP
+#!/usr/bin/env php
+<?php
+\$config = '';
+foreach ( \$argv as \$arg ) {
+	if ( 0 === strpos( \$arg, '--configuration=' ) ) {
+		\$config = substr( \$arg, strlen( '--configuration=' ) );
+	}
+}
+file_put_contents( {$log_file_php}, \$config . "\\n", FILE_APPEND | LOCK_EX );
+usleep( 400000 );
+echo json_encode(
+	[
+		'totals' => [ 'errors' => 0, 'file_errors' => 0 ],
+		'files'  => (object) [],
+		'errors' => [],
+	]
+);
+exit( 0 );
+PHP;
+
+		file_put_contents( $this->project_dir . '/vendor/bin/phpstan', $stub );
+		chmod( $this->project_dir . '/vendor/bin/phpstan', 0755 );
+
+		$command = escapeshellarg( dirname( __DIR__, 2 ) . '/bin/run-phpstan-tests' );
+		$env     = [
+			'PATH'   => (string) getenv( 'PATH' ),
+			'TMPDIR' => $this->runner_tmp_dir,
+		];
+
+		$procs = [];
+		$pipes = [];
+		for ( $i = 0; $i < 2; $i++ ) {
+			$procs[ $i ] = proc_open(
+				$command,
+				[
+					1 => [ 'pipe', 'w' ],
+					2 => [ 'pipe', 'w' ],
+				],
+				$pipes[ $i ],
+				$this->project_dir,
+				$env
+			);
+			$this->assertIsResource( $procs[ $i ] );
+		}
+
+		for ( $i = 0; $i < 2; $i++ ) {
+			$stdout = (string) stream_get_contents( $pipes[ $i ][1] );
+			$stderr = (string) stream_get_contents( $pipes[ $i ][2] );
+			fclose( $pipes[ $i ][1] );
+			fclose( $pipes[ $i ][2] );
+			$code = proc_close( $procs[ $i ] );
+			$this->assertSame( 0, $code, $stdout . $stderr );
+		}
+
+		$configs = array_values( array_filter( array_map( 'trim', explode( "\n", (string) file_get_contents( $log_file ) ) ) ) );
+		$this->assertCount( 2, $configs );
+
+		$persistent_prefix = "{$cache_root}/phpstan-features-{$hash}/";
+		$persistent_count  = 0;
+		foreach ( $configs as $cfg ) {
+			if ( 0 === strpos( $cfg, $persistent_prefix ) ) {
+				++$persistent_count;
+			}
+		}
+
+		$this->assertSame(
+			1,
+			$persistent_count,
+			'Exactly one concurrent runner must reclaim the stale lock while the other falls back to ephemeral storage. Configs: ' . implode( ', ', $configs )
+		);
 	}
 
 	public function test_phpstan_exits_nonzero_on_sigterm_without_false_ok(): void {

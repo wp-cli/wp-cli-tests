@@ -114,35 +114,106 @@ ensure_private_cache_root() {
 
 acquire_cache_lock() {
 	LOCK_PATH="$1"
+	LOCK_PID="$2"
 
-	if mkdir "$LOCK_PATH" 2>/dev/null
-	then
-		printf '%s\n' "$$" > "$LOCK_PATH/pid" 2>/dev/null || true
-		return 0
-	fi
+	php -r '
+		$lock_path    = $argv[1];
+		$owner_pid    = $argv[2];
+		$reclaim_file = $lock_path . ".reclaim";
 
-	# Lock already exists: check once whether its recorded owner PID is dead.
-	if [ -d "$LOCK_PATH" ] && [ ! -L "$LOCK_PATH" ] && [ -f "$LOCK_PATH/pid" ] && [ ! -L "$LOCK_PATH/pid" ]
-	then
-		LOCK_PID=$(cat "$LOCK_PATH/pid" 2>/dev/null || echo "")
-		case "$LOCK_PID" in
-			''|*[!0-9]*)
-				return 1
-				;;
-		esac
+		if ( is_link( $reclaim_file ) ) {
+			exit( 1 );
+		}
 
-		if ! kill -0 "$LOCK_PID" 2>/dev/null
-		then
-			rm -rf "$LOCK_PATH" 2>/dev/null || true
-			if mkdir "$LOCK_PATH" 2>/dev/null
-			then
-				printf '%s\n' "$$" > "$LOCK_PATH/pid" 2>/dev/null || true
-				return 0
-			fi
-		fi
-	fi
+		$fh = @fopen( $reclaim_file, "c+" );
+		if ( false === $fh || is_link( $reclaim_file ) ) {
+			if ( is_resource( $fh ) ) {
+				fclose( $fh );
+			}
+			exit( 1 );
+		}
 
-	return 1
+		if ( ! flock( $fh, LOCK_EX ) ) {
+			fclose( $fh );
+			exit( 1 );
+		}
+
+		$pid_file    = $lock_path . "/pid";
+		$create_lock = static function () use ( $lock_path, $pid_file, $owner_pid ): bool {
+			if ( ! @mkdir( $lock_path, 0700 ) ) {
+				return false;
+			}
+			$data = $owner_pid . "\n";
+			if ( strlen( $data ) !== @file_put_contents( $pid_file, $data ) ) {
+				@unlink( $pid_file );
+				@rmdir( $lock_path );
+				return false;
+			}
+			return true;
+		};
+
+		if ( $create_lock() ) {
+			flock( $fh, LOCK_UN );
+			fclose( $fh );
+			exit( 0 );
+		}
+
+		if ( is_dir( $lock_path ) && ! is_link( $lock_path ) && is_file( $pid_file ) && ! is_link( $pid_file ) ) {
+			$existing = trim( (string) @file_get_contents( $pid_file ) );
+			if ( preg_match( "/^[1-9][0-9]*$/", $existing ) && function_exists( "posix_kill" ) ) {
+				$pid   = (int) $existing;
+				$alive = @posix_kill( $pid, 0 );
+				if ( ! $alive && function_exists( "posix_get_last_error" ) ) {
+					$eperm = defined( "POSIX_EPERM" ) ? POSIX_EPERM : 1;
+					$alive = ( $eperm === posix_get_last_error() );
+				}
+
+				if ( ! $alive ) {
+					@unlink( $pid_file );
+					@rmdir( $lock_path );
+					if ( $create_lock() ) {
+						flock( $fh, LOCK_UN );
+						fclose( $fh );
+						exit( 0 );
+					}
+				}
+			}
+		}
+
+		flock( $fh, LOCK_UN );
+		fclose( $fh );
+		exit( 1 );
+	' -- "$LOCK_PATH" "$LOCK_PID" 2>/dev/null
+}
+
+release_cache_lock() {
+	LOCK_PATH="$1"
+	LOCK_PID="$2"
+
+	php -r '
+		$lock_path    = $argv[1];
+		$owner_pid    = $argv[2];
+		$reclaim_file = $lock_path . ".reclaim";
+		$pid_file     = $lock_path . "/pid";
+
+		$fh = ! is_link( $reclaim_file ) ? @fopen( $reclaim_file, "c+" ) : false;
+		if ( is_resource( $fh ) && ! is_link( $reclaim_file ) ) {
+			flock( $fh, LOCK_EX );
+		}
+
+		if ( is_dir( $lock_path ) && ! is_link( $lock_path ) && is_file( $pid_file ) && ! is_link( $pid_file ) ) {
+			$existing = trim( (string) @file_get_contents( $pid_file ) );
+			if ( $existing === $owner_pid ) {
+				@unlink( $pid_file );
+				@rmdir( $lock_path );
+			}
+		}
+
+		if ( is_resource( $fh ) ) {
+			flock( $fh, LOCK_UN );
+			fclose( $fh );
+		}
+	' -- "$LOCK_PATH" "$LOCK_PID" 2>/dev/null || true
 }
 
 write_if_changed() {
@@ -174,7 +245,7 @@ then
 		rm -rf "$RUN_DIR"
 		if [ -n "$OWNED_LOCK_DIR" ]
 		then
-			rm -rf "$OWNED_LOCK_DIR"
+			release_cache_lock "$OWNED_LOCK_DIR" "$$"
 			OWNED_LOCK_DIR=""
 		fi
 	}
@@ -210,7 +281,7 @@ then
 			if [ ! -L "$CANDIDATE_CACHE_DIR" ] \
 				&& [ ! -L "$CANDIDATE_CACHE_DIR/blocks" ] \
 				&& [ ! -L "$CANDIDATE_CACHE_DIR/phpstan-feature-files.neon" ] \
-				&& acquire_cache_lock "$CANDIDATE_LOCK_DIR"
+				&& acquire_cache_lock "$CANDIDATE_LOCK_DIR" "$$"
 			then
 				OWNED_LOCK_DIR="$CANDIDATE_LOCK_DIR"
 				if (umask 077 && mkdir -p "$CANDIDATE_CACHE_DIR" 2>/dev/null) \
@@ -218,7 +289,7 @@ then
 				then
 					CACHE_DIR="$CANDIDATE_CACHE_DIR"
 				else
-					rm -rf "$OWNED_LOCK_DIR"
+					release_cache_lock "$OWNED_LOCK_DIR" "$$"
 					OWNED_LOCK_DIR=""
 				fi
 			fi
@@ -355,6 +426,7 @@ then
 				php "$DIR/utils/phpstan-feature-files.php" report "$CACHE_DIR/blocks" || EXIT_CODE=$?
 			else
 				set --
+				MISSING_BATCH=0
 				for NAME in $BATCH_NAMES
 				do
 					if [ -s "$RUN_DIR/$NAME.json" ]
@@ -366,11 +438,12 @@ then
 							cat "$RUN_DIR/$NAME.stderr" >&2
 						fi
 						printf 'Error: PHPStan batch "%s" did not produce any JSON output.\n' "$NAME" >&2
+						MISSING_BATCH=1
 						EXIT_CODE=1
 					fi
 				done
 
-				if [ "$#" -gt 0 ]
+				if [ "$MISSING_BATCH" -eq 0 ] && [ "$#" -gt 0 ]
 				then
 					php "$DIR/utils/phpstan-feature-files.php" report "$CACHE_DIR/blocks" "$@" || EXIT_CODE=$?
 				fi
