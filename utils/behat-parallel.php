@@ -177,13 +177,54 @@ function wp_cli_tests_restart_without_docker( array $user_args, $rerun_paths ) {
 }
 
 /**
- * Build the shell command to run Behat with the given arguments.
+ * Build the argument vector to run Behat with the given arguments.
  *
- * @param array<string> $args
- * @return string
+ * When a worker temporary directory is provided, `-d sys_temp_dir=<dir>` is
+ * passed to PHP so `sys_get_temp_dir()` resolves to that directory even when
+ * php.ini sets `sys_temp_dir` (which otherwise overrides TMPDIR/TEMP/TMP).
+ *
+ * @param array<string> $args       Arguments to pass to Behat.
+ * @param string|null   $worker_tmp Optional. Worker-specific temporary directory.
+ * @return array<string>
  */
-function wp_cli_tests_behat_command( array $args ) {
-	return escapeshellarg( PHP_BINARY ) . ' vendor/bin/behat ' . implode( ' ', array_map( 'escapeshellarg', $args ) );
+function wp_cli_tests_behat_command_args( array $args, $worker_tmp = null ) {
+	$command = [ PHP_BINARY ];
+
+	if ( null !== $worker_tmp && '' !== $worker_tmp ) {
+		$command[] = '-d';
+		$command[] = 'sys_temp_dir=' . $worker_tmp;
+	}
+
+	$command[] = 'vendor/bin/behat';
+
+	return array_merge( $command, $args );
+}
+
+/**
+ * Build the command for proc_open() to run Behat with the given arguments.
+ *
+ * On PHP 7.4+, returns an argument array so proc_open() invokes the executable
+ * directly (via CreateProcessW on Windows) without going through cmd.exe or
+ * escapeshellarg() (which replaces `"`, `%`, and `!` with spaces on Windows).
+ * On PHP < 7.4, falls back to a quoted shell string prepared for proc_open().
+ *
+ * @param array<string> $args        Arguments to pass to Behat.
+ * @param string|null   $worker_tmp  Optional. Worker-specific temporary directory.
+ * @param bool|null     $is_windows  Optional. Override Windows detection for testing.
+ * @param string|null   $php_version Optional. Override PHP version for testing.
+ * @return array<string>|string
+ */
+function wp_cli_tests_behat_command( array $args, $worker_tmp = null, $is_windows = null, $php_version = null ) {
+	$command_args = wp_cli_tests_behat_command_args( $args, $worker_tmp );
+	$version      = null === $php_version ? PHP_VERSION : $php_version;
+
+	if ( version_compare( $version, '7.4', '>=' ) ) {
+		return $command_args;
+	}
+
+	$command = implode( ' ', array_map( 'escapeshellarg', $command_args ) );
+
+	return wp_cli_tests_proc_open_command( $command, $is_windows, $version );
 }
 
 /**
@@ -230,14 +271,17 @@ function wp_cli_tests_normalize_exit_code( $code ) {
 /**
  * Run Behat in the current process' environment and exit with its exit code.
  *
- * Uses proc_open() with wp_cli_tests_proc_open_command() rather than passthru()
- * so Windows `cmd.exe /c` does not strip the quotes around PHP_BINARY and the
- * trailing argument on either PHP 7.x or PHP 8.x.
+ * Uses proc_open() with wp_cli_tests_behat_command() (array command on PHP 7.4+,
+ * wrapped string command on Windows PHP < 7.4) rather than passthru() so Windows
+ * `cmd.exe /c` does not strip quotes or mangle special characters.
  *
  * @param array<string> $args
  */
 function wp_cli_tests_run_behat_and_exit( array $args ) {
-	$proc = proc_open( wp_cli_tests_proc_open_command( wp_cli_tests_behat_command( $args ) ), [ STDIN, STDOUT, STDERR ], $pipes );
+	// Pass an empty descriptor spec so the child inherits stdin/stdout/stderr
+	// directly; passing the STDOUT resource rewinds fd 1 to offset 0 when stdout
+	// is redirected to a file, overwriting earlier output such as shard headers.
+	$proc = proc_open( wp_cli_tests_behat_command( $args ), [], $pipes );
 	if ( ! is_resource( $proc ) ) {
 		exit( 1 );
 	}
@@ -1036,13 +1080,13 @@ foreach ( $shards as $index => $paths ) {
 
 	$env = wp_cli_tests_worker_env( getenv(), $index, $base_dir, $db_name, $shard );
 
-	if ( $index > 0 && ! is_dir( $env['TMPDIR'] ) ) {
-		mkdir( $env['TMPDIR'], 0777, true );
+	$worker_tmp = $index > 0 ? $env['TMPDIR'] : null;
+	if ( null !== $worker_tmp && ! is_dir( $worker_tmp ) ) {
+		mkdir( $worker_tmp, 0777, true );
 	}
 
-	$output = $base_dir . DIRECTORY_SEPARATOR . "worker-{$index}.log";
-	file_put_contents( $output, '' );
-	$command = wp_cli_tests_behat_command( array_merge( $all_args, [ $list ] ) );
+	$output  = $base_dir . DIRECTORY_SEPARATOR . "worker-{$index}.log";
+	$command = wp_cli_tests_behat_command( array_merge( $all_args, [ $list ] ), $worker_tmp );
 
 	if ( $docker ) {
 		$name         = 'wp-cli-tests-' . substr( md5( $base_dir ), 0, 8 ) . "-{$index}";
@@ -1052,17 +1096,29 @@ foreach ( $shards as $index => $paths ) {
 		$command      = wp_cli_tests_docker_worker_command( $name, (string) $php_image, $db_image, $mounts, array_values( $user_args ), $list );
 	}
 
+	// Open a single write handle shared by stdout and stderr so both streams
+	// share one file offset on Windows instead of overwriting each other.
+	$log_handle = fopen( $output, 'wb' );
+	if ( false === $log_handle ) {
+		fwrite( STDERR, "Error: Could not open log file for worker {$index}.\n" );
+		$exit_code = max( $exit_code, 1 );
+		$failed    = array_merge( $failed, $paths );
+		continue;
+	}
+
 	$proc = proc_open(
-		wp_cli_tests_proc_open_command( $command ),
+		$command,
 		[
 			0 => [ 'file', $null_device, 'r' ],
-			1 => [ 'file', $output, 'a' ],
-			2 => [ 'file', $output, 'a' ],
+			1 => $log_handle,
+			2 => $log_handle,
 		],
 		$pipes,
 		null,
 		$env
 	);
+
+	fclose( $log_handle );
 
 	if ( ! is_resource( $proc ) ) {
 		fwrite( STDERR, "Error: Could not start worker {$index}.\n" );

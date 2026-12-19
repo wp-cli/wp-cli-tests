@@ -2155,8 +2155,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 			// would pass a different path to `rmdir` and leave the original directory behind.
 			if ( false === strpbrk( $win_dir, '!%' ) ) {
 				$handle = popen( 'start /B "" cmd /c rmdir /s /q ' . escapeshellarg( $win_dir ) . ' < NUL > NUL 2>&1', 'r' );
-				if ( false !== $handle ) {
-					pclose( $handle );
+				if ( false !== $handle && 0 === pclose( $handle ) ) {
 					return;
 				}
 			}

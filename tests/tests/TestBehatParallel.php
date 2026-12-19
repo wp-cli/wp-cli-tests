@@ -122,6 +122,92 @@ class TestBehatParallel extends TestCase {
 		$this->assertSame( 1, wp_cli_tests_normalize_exit_code( -9 ) );
 	}
 
+	public function test_behat_command_uses_array_on_php_74_plus_and_preserves_special_chars(): void {
+		$special_args = [ '--name=say "hi" 100%! now', 'path with spaces' ];
+
+		$this->assertSame(
+			array_merge( [ PHP_BINARY, 'vendor/bin/behat' ], $special_args ),
+			wp_cli_tests_behat_command_args( $special_args )
+		);
+
+		$this->assertSame(
+			array_merge( [ PHP_BINARY, '-d', 'sys_temp_dir=D:\\Temp\\worker-1', 'vendor/bin/behat' ], $special_args ),
+			wp_cli_tests_behat_command_args( $special_args, 'D:\\Temp\\worker-1' )
+		);
+
+		$php74_cmd = wp_cli_tests_behat_command( $special_args, 'D:\\Temp\\worker-1', true, '7.4.0' );
+		$this->assertIsArray( $php74_cmd );
+		$this->assertSame( 'sys_temp_dir=D:\\Temp\\worker-1', $php74_cmd[2] );
+		$this->assertContains( '--name=say "hi" 100%! now', $php74_cmd );
+		$this->assertContains( 'path with spaces', $php74_cmd );
+
+		$php73_win_cmd = wp_cli_tests_behat_command( [ '--strict' ], '/tmp/w1', true, '7.3.33' );
+		$this->assertIsString( $php73_win_cmd );
+		$this->assertStringStartsWith( '"', $php73_win_cmd );
+		$this->assertStringEndsWith( '"', $php73_win_cmd );
+
+		if ( version_compare( PHP_VERSION, '7.4', '>=' ) ) {
+			$roundtrip_args = [ 'say "hi"', '100% done!', 'path with spaces' ];
+			$process        = proc_open(
+				array_merge( [ PHP_BINARY, '-r', 'echo json_encode(array_slice($argv, 1));', '--' ], $roundtrip_args ),
+				[ 1 => [ 'pipe', 'w' ] ],
+				$pipes
+			);
+			$this->assertIsResource( $process );
+			$stdout = (string) stream_get_contents( $pipes[1] );
+			fclose( $pipes[1] );
+			$this->assertSame( 0, proc_close( $process ) );
+			$this->assertSame( $roundtrip_args, json_decode( $stdout, true ) );
+		}
+	}
+
+	public function test_sys_temp_dir_ini_override_isolates_worker_temp_dir(): void {
+		$root     = Utils\get_temp_dir() . uniqid( 'wp-cli-test-sys-temp-dir-', true );
+		$decoy    = $root . DIRECTORY_SEPARATOR . 'decoy';
+		$isolated = $root . DIRECTORY_SEPARATOR . 'isolated';
+		mkdir( $decoy, 0777, true );
+		mkdir( $isolated, 0777, true );
+
+		try {
+			$decoy_real    = (string) realpath( $decoy );
+			$isolated_real = (string) realpath( $isolated );
+
+			// Passing `-d sys_temp_dir=<isolated>` after an earlier `sys_temp_dir`
+			// setting and decoy TMPDIR/TEMP/TMP env vars must still resolve to <isolated>.
+			$args    = [ PHP_BINARY, '-d', 'sys_temp_dir=' . $decoy_real, '-d', 'sys_temp_dir=' . $isolated_real, '-r', 'echo sys_get_temp_dir();' ];
+			$command = version_compare( PHP_VERSION, '7.4', '>=' )
+				? $args
+				: wp_cli_tests_proc_open_command( implode( ' ', array_map( 'escapeshellarg', $args ) ) );
+
+			$env = getenv();
+			if ( DIRECTORY_SEPARATOR === '\\' ) {
+				foreach ( array_keys( $env ) as $key ) {
+					if ( in_array( strtoupper( (string) $key ), [ 'TMPDIR', 'TEMP', 'TMP' ], true ) ) {
+						unset( $env[ $key ] );
+					}
+				}
+			}
+			$env['TMPDIR'] = $decoy_real;
+			$env['TEMP']   = $decoy_real;
+			$env['TMP']    = $decoy_real;
+
+			$process = proc_open(
+				$command,
+				[ 1 => [ 'pipe', 'w' ] ],
+				$pipes,
+				null,
+				$env
+			);
+			$this->assertIsResource( $process );
+			$stdout = (string) stream_get_contents( $pipes[1] );
+			fclose( $pipes[1] );
+			$this->assertSame( 0, proc_close( $process ) );
+			$this->assertSame( $isolated_real, realpath( $stdout ) );
+		} finally {
+			$this->remove_dir( $root );
+		}
+	}
+
 	public function test_parallel_workers_run_every_scenario_once(): void {
 		$this->set_up_temp_project();
 		$expected = $this->write_features();
@@ -344,8 +430,7 @@ class TestBehatParallel extends TestCase {
 	 * @return array{output: string, exit_code: int}
 	 */
 	private function run_runner( int $workers, array $user_args = [], array $extra_env = [] ): array {
-		$script  = dirname( dirname( __DIR__ ) ) . DIRECTORY_SEPARATOR . 'utils' . DIRECTORY_SEPARATOR . 'behat-parallel.php';
-		$command = array_merge( [ PHP_BINARY, $script, (string) $workers, '--dry-run', '--format=progress', '--' ], $user_args );
+		$script = dirname( dirname( __DIR__ ) ) . DIRECTORY_SEPARATOR . 'utils' . DIRECTORY_SEPARATOR . 'behat-parallel.php';
 
 		$env = getenv();
 		if ( DIRECTORY_SEPARATOR === '\\' ) {
@@ -382,8 +467,12 @@ class TestBehatParallel extends TestCase {
 		);
 
 		// As run-behat-tests does for a Behat that does not read behat.yml.
-		$converter = proc_open(
-			wp_cli_tests_proc_open_command( escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( dirname( dirname( __DIR__ ) ) . DIRECTORY_SEPARATOR . 'utils' . DIRECTORY_SEPARATOR . 'behat-config.php' ) ),
+		$converter_args = [ PHP_BINARY, dirname( dirname( __DIR__ ) ) . DIRECTORY_SEPARATOR . 'utils' . DIRECTORY_SEPARATOR . 'behat-config.php' ];
+		$converter_cmd  = version_compare( PHP_VERSION, '7.4', '>=' )
+			? $converter_args
+			: wp_cli_tests_proc_open_command( implode( ' ', array_map( 'escapeshellarg', $converter_args ) ) );
+		$converter      = proc_open(
+			$converter_cmd,
 			[ 1 => [ 'pipe', 'w' ] ],
 			$converter_pipes,
 			$this->temp_dir,
@@ -398,21 +487,37 @@ class TestBehatParallel extends TestCase {
 			$env['BEHAT_PARAMS'] = $params;
 		}
 
+		$command_args = array_merge(
+			[ PHP_BINARY, '-d', 'sys_temp_dir=' . (string) $this->runner_tmp_dir, $script, (string) $workers, '--dry-run', '--format=progress', '--' ],
+			$user_args
+		);
+		$command      = version_compare( PHP_VERSION, '7.4', '>=' )
+			? $command_args
+			: wp_cli_tests_proc_open_command( implode( ' ', array_map( 'escapeshellarg', $command_args ) ) );
+
+		$output_file = (string) $this->runner_tmp_dir . DIRECTORY_SEPARATOR . 'runner-output.log';
+		$log_handle  = fopen( $output_file, 'wb' );
+		$this->assertIsResource( $log_handle );
+
 		$process = proc_open(
-			wp_cli_tests_proc_open_command( implode( ' ', array_map( 'escapeshellarg', $command ) ) . ' 2>&1' ),
-			[ 1 => [ 'pipe', 'w' ] ],
+			$command,
+			[
+				1 => $log_handle,
+				2 => $log_handle,
+			],
 			$pipes,
 			$this->temp_dir,
 			$env
 		);
+		fclose( $log_handle );
 		$this->assertIsResource( $process );
 
-		$output = (string) stream_get_contents( $pipes[1] );
-		fclose( $pipes[1] );
+		$exit_code = proc_close( $process );
+		$output    = (string) file_get_contents( $output_file );
 
 		return [
 			'output'    => $output,
-			'exit_code' => proc_close( $process ),
+			'exit_code' => $exit_code,
 		];
 	}
 
