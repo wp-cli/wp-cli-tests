@@ -478,7 +478,80 @@ class TestCoreSymlinkAndOpcache extends TestCase {
 					new StepNode( 'When', 'I run `wp dist-archive .`', [], 3, 'When' ),
 				],
 			],
+			'wp cron event run wp_version_check'    => [
+				[
+					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
+					new StepNode( 'When', 'I run `wp cron event run wp_version_check`', [], 3, 'When' ),
+				],
+			],
+			'wp cron event run --all'               => [
+				[
+					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
+					new StepNode( 'When', 'I run `wp cron event run --all`', [], 3, 'When' ),
+				],
+			],
+			'wp cron test'                          => [
+				[
+					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
+					new StepNode( 'When', 'I run `wp cron test`', [], 3, 'When' ),
+				],
+			],
+			'wp find default'                       => [
+				[
+					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
+					new StepNode( 'When', 'I run `wp find . --format=count`', [], 3, 'When' ),
+				],
+			],
+			'wp find with global flags'             => [
+				[
+					new StepNode( 'Given', 'a WP installation', [], 2, 'Given' ),
+					new StepNode( 'When', 'I run `wp --skip-plugins --path=subdir find .`', [], 3, 'When' ),
+				],
+			],
 		];
+	}
+
+	public function test_copy_wp_core_aborts_when_symlink_detachment_fails(): void {
+		if ( Utils\is_windows() ) {
+			$this->markTestSkipped( 'POSIX directory permissions are required to simulate failed unlink.' );
+		}
+		if ( function_exists( 'posix_geteuid' ) && 0 === posix_geteuid() ) {
+			$this->markTestSkipped( 'Cannot simulate unlink permission failure as root.' );
+		}
+
+		$cache_v1 = $this->temp_dir . '/cache-v1';
+		$cache_v2 = $this->temp_dir . '/cache-v2';
+		foreach ( [ [ $cache_v1, 'v1' ], [ $cache_v2, 'v2' ] ] as $spec ) {
+			list( $dir, $ver ) = $spec;
+			mkdir( "{$dir}/wp-includes", 0777, true );
+			mkdir( "{$dir}/wp-admin/includes", 0777, true );
+			file_put_contents( "{$dir}/wp-includes/version.php", "<?php \$wp_version = '{$ver}';" );
+			file_put_contents( "{$dir}/wp-admin/includes/admin.php", "<?php // {$ver}" );
+		}
+		$dest = $this->temp_dir . '/locked-site';
+		mkdir( $dest, 0777, true );
+
+		self::copy_wp_core( $cache_v1, $dest, true );
+		$this->assertTrue( is_link( "{$dest}/wp-includes" ) );
+
+		// Make $dest read-only so detaching the existing wp-includes symlink fails.
+		chmod( $dest, 0555 );
+
+		try {
+			$threw = false;
+			try {
+				self::copy_wp_core( $cache_v2, $dest, false );
+			} catch ( RuntimeException $e ) {
+				$threw = true;
+				$this->assertStringContainsString( 'Could not detach existing symlink', $e->getMessage() );
+			}
+
+			$this->assertTrue( $threw, 'Expected RuntimeException when detaching wp-includes symlink fails.' );
+			// The v1 cache must remain completely untouched.
+			$this->assertStringContainsString( 'v1', (string) file_get_contents( "{$cache_v1}/wp-includes/version.php" ) );
+		} finally {
+			chmod( $dest, 0755 );
+		}
 	}
 
 	public function test_scenario_may_modify_wp_core_checks_feature_background(): void {

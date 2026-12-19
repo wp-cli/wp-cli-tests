@@ -54,7 +54,7 @@ class FeatureContext implements Context, LegacyAnnotations {
 	 *
 	 * @var string
 	 */
-	private const WP_CORE_MODIFICATION_PATTERN = '/wp-includes|wp-admin|\b(?:WPINC|BLOCKS_PATH)\b|\bcore\b[^\n`]*\b(?:update|upgrade|download|verify-checksums|is-installed)\b|\bchecksum\b[^\n`]*\bcore\b|\blanguage\b[^\n`]*\bcore\b|\bi18n\s+make-|\bdist-archive\b/i';
+	private const WP_CORE_MODIFICATION_PATTERN = '/wp-includes|wp-admin|\b(?:WPINC|BLOCKS_PATH)\b|\bcore\b[^\n`]*\b(?:update|upgrade|download|verify-checksums|is-installed)\b|\bchecksum\b[^\n`]*\bcore\b|\blanguage\b[^\n`]*\bcore\b|\bcron\b[^\n`]*\b(?:event\b[^\n`]*\brun|test)\b|\bwp(?:\s+(?:--(?:[^\s\'"]|\'[^\']*\'|"[^"]*")+|@[^\s]+))*\s+find\b|\bi18n\s+make-|\bdist-archive\b/i';
 
 	/**
 	 * The result of the last command run with `When I run` or `When I try`. Lives until the end of the scenario.
@@ -2207,13 +2207,27 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 	 * Unlink a symbolic link (handling directory symlinks/junctions on Windows).
 	 *
 	 * @param string $path
+	 * @param bool   $throw_on_failure Throw RuntimeException if the symlink still exists after unlink.
+	 * @return bool True if the symlink was removed or no longer exists, false otherwise.
 	 */
-	private static function unlink_symlink( $path ): void {
-		if ( Utils\is_windows() && is_dir( $path ) ) {
-			@rmdir( $path );
-		} else {
-			@unlink( $path );
+	private static function unlink_symlink( $path, bool $throw_on_failure = false ): bool {
+		$removed = ( Utils\is_windows() && is_dir( $path ) )
+			? @rmdir( $path )
+			: @unlink( $path );
+
+		if ( ! $removed && is_link( $path ) ) {
+			if ( $throw_on_failure ) {
+				throw new RuntimeException(
+					sprintf(
+						"Could not detach existing symlink '%s' before copying.",
+						$path
+					)
+				);
+			}
+			return false;
 		}
+
+		return true;
 	}
 
 	/**
@@ -2385,14 +2399,14 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 			$dest_path = rtrim( $dest_dir, '/\\' ) . DIRECTORY_SEPARATOR . $iterator->getSubPathname();
 			if ( $item->isDir() ) {
 				if ( is_link( $dest_path ) ) {
-					self::unlink_symlink( $dest_path );
+					self::unlink_symlink( $dest_path, true );
 				}
 				if ( ! is_dir( $dest_path ) ) {
 					mkdir( $dest_path, 0777, true );
 				}
 			} else {
 				if ( is_link( $dest_path ) ) {
-					self::unlink_symlink( $dest_path );
+					self::unlink_symlink( $dest_path, true );
 				}
 				copy( $item->getPathname(), $dest_path );
 			}
@@ -2519,7 +2533,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 			foreach ( [ 'wp-includes', 'wp-admin/includes' ] as $rel_path ) {
 				$candidate = "{$dest_dir}/{$rel_path}";
 				if ( is_link( $candidate ) ) {
-					self::unlink_symlink( $candidate );
+					self::unlink_symlink( $candidate, true );
 				}
 			}
 
@@ -2543,7 +2557,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 				self::copy_wp_admin_with_symlinked_includes( $src_path, $dest_path );
 			} elseif ( is_dir( $src_path ) ) {
 				if ( is_link( $dest_path ) ) {
-					self::unlink_symlink( $dest_path );
+					self::unlink_symlink( $dest_path, true );
 				}
 				if ( ! is_dir( $dest_path ) ) {
 					mkdir( $dest_path, 0777, true );
@@ -2551,7 +2565,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 				self::copy_dir_cow( $src_path, $dest_path );
 			} else {
 				if ( is_link( $dest_path ) ) {
-					self::unlink_symlink( $dest_path );
+					self::unlink_symlink( $dest_path, true );
 				}
 				copy( $src_path, $dest_path );
 			}
@@ -2566,7 +2580,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 	 */
 	private static function copy_wp_admin_with_symlinked_includes( $src_admin, $dest_admin ): void {
 		if ( is_link( $dest_admin ) ) {
-			self::unlink_symlink( $dest_admin );
+			self::unlink_symlink( $dest_admin, true );
 		}
 		if ( ! is_dir( $dest_admin ) ) {
 			mkdir( $dest_admin, 0777, true );
@@ -2586,7 +2600,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 				self::symlink_or_copy_dir( $src_path, $dest_path );
 			} elseif ( is_dir( $src_path ) ) {
 				if ( is_link( $dest_path ) ) {
-					self::unlink_symlink( $dest_path );
+					self::unlink_symlink( $dest_path, true );
 				}
 				if ( ! is_dir( $dest_path ) ) {
 					mkdir( $dest_path, 0777, true );
@@ -2594,7 +2608,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 				self::copy_dir_cow( $src_path, $dest_path );
 			} else {
 				if ( is_link( $dest_path ) ) {
-					self::unlink_symlink( $dest_path );
+					self::unlink_symlink( $dest_path, true );
 				}
 				copy( $src_path, $dest_path );
 			}
@@ -2616,7 +2630,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 			if ( readlink( $dest_path ) === $target ) {
 				return;
 			}
-			self::unlink_symlink( $dest_path );
+			self::unlink_symlink( $dest_path, true );
 		} elseif ( is_dir( $dest_path ) ) {
 			self::copy_dir_cow( $src_path, $dest_path );
 			return;
