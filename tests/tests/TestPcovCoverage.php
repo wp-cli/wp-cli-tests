@@ -86,20 +86,19 @@ class TestPcovCoverage extends TestCase {
 
 	/**
 	 * @param Filter                $filter
-	 * @param bool|null             $has_pcov
 	 * @param array<string, string> $driver_classes
 	 * @return object
 	 */
-	private function create_coverage_driver( Filter $filter, ?bool $has_pcov = null, array $driver_classes = [] ) {
+	private function create_coverage_driver( Filter $filter, array $driver_classes = [] ) {
 		$factory = Closure::bind(
-			static function ( Filter $flt, ?bool $pcov, array $classes ) {
-				return FeatureContext::create_coverage_driver( $flt, $pcov, $classes );
+			static function ( Filter $flt, array $classes ) {
+				return FeatureContext::create_coverage_driver( $flt, $classes );
 			},
 			null,
 			FeatureContext::class
 		);
 
-		return $factory( $filter, $has_pcov, $driver_classes );
+		return $factory( $filter, $driver_classes );
 	}
 
 	private function load_generate_coverage_helpers(): void {
@@ -232,71 +231,162 @@ class TestPcovCoverage extends TestCase {
 	public function test_create_coverage_driver_supports_early_v9_and_legacy_v7_v8(): void {
 		$filter = new Filter();
 
-		$pcov_stub = new class( $filter ) {
-			/** @var Filter */
-			public $filter;
-
-			public function __construct( Filter $filter ) {
-				$this->filter = $filter;
-			}
-		};
-
-		$xdebug_v9_stub = new class( $filter ) {
-			/** @var Filter */
-			public $filter;
-
-			public function __construct( Filter $filter ) {
-				$this->filter = $filter;
+		$driver_factory_stub = new class() {
+			/**
+			 * @param Filter $filter
+			 * @return object
+			 */
+			// phpcs:ignore WordPress.NamingConventions.ValidFunctionName.MethodNameInvalid -- Matches php-code-coverage Driver::forLineCoverage().
+			public static function forLineCoverage( Filter $filter ) {
+				return (object) [
+					'source' => 'early-v9-factory',
+					'filter' => $filter,
+				];
 			}
 		};
 
 		$xdebug_legacy_stub = new class() {
 		};
 
-		$pcov_class          = get_class( $pcov_stub );
-		$xdebug_v9_class     = get_class( $xdebug_v9_stub );
-		$xdebug_legacy_class = get_class( $xdebug_legacy_stub );
+		$driver_factory_class = get_class( $driver_factory_stub );
+		$xdebug_legacy_class  = get_class( $xdebug_legacy_stub );
 
-		// Early v9 (no Selector) with PCOV enabled selects PcovDriver($filter).
+		// Early v9 (no Selector) delegates to Driver::forLineCoverage($filter),
+		// which picks PCOV, Xdebug 3, Xdebug 2, or Phpdbg appropriately.
 		$driver = $this->create_coverage_driver(
 			$filter,
-			true,
 			[
-				'selector'      => 'WP_CLI\Tests\MissingSelector',
-				'pcov'          => $pcov_class,
-				'xdebug_v9'     => $xdebug_v9_class,
-				'xdebug_legacy' => $xdebug_legacy_class,
+				'selector'       => 'WP_CLI\Tests\MissingSelector',
+				'driver_factory' => $driver_factory_class,
+				'xdebug_legacy'  => $xdebug_legacy_class,
 			]
 		);
-		$this->assertInstanceOf( $pcov_class, $driver );
+		$this->assertSame( 'early-v9-factory', $driver->source );
 		$this->assertSame( $filter, $driver->filter );
 
-		// Early v9 (no Selector) without PCOV selects Xdebug*Driver($filter).
+		// Legacy v7/v8 (no Selector, no Driver::forLineCoverage) selects zero-arg Driver\Xdebug.
 		$driver = $this->create_coverage_driver(
 			$filter,
-			false,
 			[
-				'selector'      => 'WP_CLI\Tests\MissingSelector',
-				'pcov'          => $pcov_class,
-				'xdebug_v9'     => $xdebug_v9_class,
-				'xdebug_legacy' => $xdebug_legacy_class,
-			]
-		);
-		$this->assertInstanceOf( $xdebug_v9_class, $driver );
-		$this->assertSame( $filter, $driver->filter );
-
-		// Legacy v7/v8 (no Selector, no v9 drivers) selects zero-arg Driver\Xdebug.
-		$driver = $this->create_coverage_driver(
-			$filter,
-			true,
-			[
-				'selector'      => 'WP_CLI\Tests\MissingSelector',
-				'pcov'          => 'WP_CLI\Tests\MissingPcovDriver',
-				'xdebug_v9'     => 'WP_CLI\Tests\MissingXdebugDriver',
-				'xdebug_legacy' => $xdebug_legacy_class,
+				'selector'       => 'WP_CLI\Tests\MissingSelector',
+				'driver_factory' => 'WP_CLI\Tests\MissingDriverFactory',
+				'xdebug_legacy'  => $xdebug_legacy_class,
 			]
 		);
 		$this->assertInstanceOf( $xdebug_legacy_class, $driver );
+	}
+
+	public function test_merge_coverage_reports_resets_cached_process_env_for_subsequent_suites(): void {
+		$raw_data_class = $this->get_raw_coverage_data_class();
+		if ( null === $raw_data_class ) {
+			$this->markTestSkipped( 'Installed php-code-coverage does not provide RawCodeCoverageData.' );
+		}
+
+		$this->load_generate_coverage_helpers();
+
+		$project_dir = $this->create_sample_project();
+		$covered     = (string) realpath( "{$project_dir}/src/Covered.php" );
+		$logs_dir    = "{$project_dir}/build/logs";
+
+		putenv( 'WP_CLI_TEST_COVERAGE=true' );
+
+		$save_and_reset = Closure::bind(
+			static function ( string $proj ): array {
+				$saved                                 = [
+					FeatureContext::$behat_run_dir,
+					FeatureContext::$coverage_run_dir,
+					FeatureContext::$coverage_filter_file,
+					FeatureContext::$process_env_variables,
+				];
+				FeatureContext::$behat_run_dir         = $proj;
+				FeatureContext::$coverage_run_dir      = null;
+				FeatureContext::$coverage_filter_file  = null;
+				FeatureContext::$process_env_variables = null;
+				return $saved;
+			},
+			null,
+			FeatureContext::class
+		);
+
+		$restore = Closure::bind(
+			static function ( array $saved ): void {
+				list(
+					FeatureContext::$behat_run_dir,
+					FeatureContext::$coverage_run_dir,
+					FeatureContext::$coverage_filter_file,
+					FeatureContext::$process_env_variables
+				) = $saved;
+			},
+			null,
+			FeatureContext::class
+		);
+
+		$prime_suite_env = Closure::bind(
+			static function ( string $proj ): array {
+				if ( null !== FeatureContext::$process_env_variables ) {
+					return FeatureContext::$process_env_variables;
+				}
+				$run_dir                               = FeatureContext::get_coverage_run_dir( $proj, true );
+				$filter_file                           = FeatureContext::write_coverage_filter_file( $proj, $run_dir );
+				FeatureContext::$process_env_variables = [
+					'WP_CLI_TEST_COVERAGE_DIR'         => $run_dir,
+					'WP_CLI_TEST_COVERAGE_FILTER_FILE' => (string) $filter_file,
+				];
+				return FeatureContext::$process_env_variables;
+			},
+			null,
+			FeatureContext::class
+		);
+
+		$is_env_cached = Closure::bind(
+			static function (): bool {
+				return null !== FeatureContext::$process_env_variables;
+			},
+			null,
+			FeatureContext::class
+		);
+
+		$saved = $save_and_reset( $project_dir );
+
+		try {
+			// Suite 1: shell-only (produces no coverage files), then merges & resets state.
+			$suite1_env = $prime_suite_env( $project_dir );
+			$suite1_dir = $suite1_env['WP_CLI_TEST_COVERAGE_DIR'];
+			$this->assertTrue( $is_env_cached() );
+			$this->assertDirectoryExists( $suite1_dir );
+
+			FeatureContext::merge_coverage_reports( $this->createStub( Driver::class ) );
+
+			$this->assertFalse( $is_env_cached(), 'merge_coverage_reports() must reset cached process env.' );
+			$this->assertDirectoryDoesNotExist( $suite1_dir );
+			$this->assertFileDoesNotExist( "{$logs_dir}/behat-coverage.xml" );
+
+			// Suite 2: allocates a fresh coverage directory and produces the Clover report.
+			$suite2_env = $prime_suite_env( $project_dir );
+			$suite2_dir = $suite2_env['WP_CLI_TEST_COVERAGE_DIR'];
+			$this->assertNotSame( $suite1_dir, $suite2_dir );
+			$this->assertDirectoryExists( $suite2_dir );
+			$this->assertFileExists( $suite2_env['WP_CLI_TEST_COVERAGE_FILTER_FILE'] );
+
+			wp_cli_tests_coverage_append_raw_record(
+				"{$suite2_dir}/raw.jsonl",
+				[
+					$covered => [
+						8 => 1,
+						9 => 1,
+					],
+				]
+			);
+
+			FeatureContext::merge_coverage_reports( $this->createStub( Driver::class ) );
+
+			$this->assertFalse( $is_env_cached() );
+			$this->assertDirectoryDoesNotExist( $suite2_dir );
+			$this->assertFileExists( "{$logs_dir}/behat-coverage.xml" );
+			$this->assertStringContainsString( $covered, (string) file_get_contents( "{$logs_dir}/behat-coverage.xml" ) );
+		} finally {
+			$restore( $saved );
+		}
 	}
 
 	public function test_php_tuning_is_skipped_during_xdebug_coverage(): void {

@@ -324,6 +324,15 @@ class FeatureContext implements Context, LegacyAnnotations {
 	private static $coverage_filter_file = null;
 
 	/**
+	 * Memoized environment variables for launched `wp` processes.
+	 * Reset after each suite's coverage merge so multi-suite Behat runs allocate
+	 * fresh per-suite coverage directories and filter files.
+	 *
+	 * @var array<string, string|int>|null
+	 */
+	private static $process_env_variables = null;
+
+	/**
 	 * Whether tests are currently running with code coverage collection.
 	 *
 	 * @return bool
@@ -354,23 +363,20 @@ class FeatureContext implements Context, LegacyAnnotations {
 	 * Whether the installed php-code-coverage library provides a PCOV-capable driver.
 	 *
 	 * php-code-coverage v9.2+/v10+ provides Driver\Selector (which selects PCOV when available),
-	 * early v9.0–9.1 provides Driver\PcovDriver, and v7/v8 only uses Driver\Xdebug.
+	 * early v9.0–9.1 provides Driver::forLineCoverage(), and v7/v8 only uses Driver\Xdebug.
 	 *
-	 * @param array<string> $candidates Optional driver class names to check, used by tests.
+	 * @param string|null $selector_class       Optional Selector class name override, used by tests.
+	 * @param string|null $driver_factory_class Optional Driver factory class name override, used by tests.
 	 */
 	private static function coverage_driver_supports_pcov(
-		array $candidates = [
-			Selector::class,
-			'SebastianBergmann\CodeCoverage\Driver\PcovDriver',
-		]
+		?string $selector_class = null,
+		?string $driver_factory_class = null
 	): bool {
-		foreach ( $candidates as $class ) {
-			if ( class_exists( $class ) ) {
-				return true;
-			}
-		}
+		$selector_class       = null !== $selector_class ? $selector_class : Selector::class;
+		$driver_factory_class = null !== $driver_factory_class ? $driver_factory_class : 'SebastianBergmann\CodeCoverage\Driver\Driver';
 
-		return false;
+		return class_exists( $selector_class )
+			|| ( class_exists( $driver_factory_class ) && method_exists( $driver_factory_class, 'forLineCoverage' ) );
 	}
 
 	/**
@@ -389,15 +395,14 @@ class FeatureContext implements Context, LegacyAnnotations {
 	/**
 	 * Instantiate a line-coverage driver compatible with the installed php-code-coverage version.
 	 *
-	 * Uses Driver\Selector on v9.2+/v10+, falls back to early v9 PcovDriver/Xdebug*Driver
-	 * constructors, and finally legacy v7/v8 Driver\Xdebug.
+	 * Uses Driver\Selector on v9.2+/v10+, falls back to early v9 Driver::forLineCoverage(),
+	 * and finally legacy v7/v8 Driver\Xdebug.
 	 *
 	 * @param Filter                $filter         Coverage filter to pass to v9+ drivers.
-	 * @param bool|null             $has_pcov       Optional override for whether PCOV is active, used by tests.
 	 * @param array<string, string> $driver_classes Optional class-name overrides used by tests.
 	 * @return \SebastianBergmann\CodeCoverage\Driver\Driver
 	 */
-	private static function create_coverage_driver( Filter $filter, ?bool $has_pcov = null, array $driver_classes = [] ) {
+	private static function create_coverage_driver( Filter $filter, array $driver_classes = [] ) {
 		$selector_class = $driver_classes['selector'] ?? Selector::class;
 		if ( class_exists( $selector_class ) ) {
 			/** @var Selector $selector */
@@ -405,28 +410,13 @@ class FeatureContext implements Context, LegacyAnnotations {
 			return $selector->forLineCoverage( $filter );
 		}
 
-		$has_pcov   = null !== $has_pcov ? $has_pcov : self::has_pcov();
-		$pcov_class = $driver_classes['pcov'] ?? 'SebastianBergmann\CodeCoverage\Driver\PcovDriver';
-		if ( $has_pcov && class_exists( $pcov_class ) ) {
+		$driver_factory_class = $driver_classes['driver_factory'] ?? 'SebastianBergmann\CodeCoverage\Driver\Driver';
+		if ( class_exists( $driver_factory_class ) && method_exists( $driver_factory_class, 'forLineCoverage' ) ) {
+			/** @var callable $factory */
+			$factory = [ $driver_factory_class, 'forLineCoverage' ];
 			/** @var \SebastianBergmann\CodeCoverage\Driver\Driver $driver */
-			$driver = new $pcov_class( $filter );
+			$driver = $factory( $filter );
 			return $driver;
-		}
-
-		$xdebug_candidates = isset( $driver_classes['xdebug_v9'] )
-			? [ $driver_classes['xdebug_v9'] ]
-			: [
-				'SebastianBergmann\CodeCoverage\Driver\Xdebug3Driver',
-				'SebastianBergmann\CodeCoverage\Driver\Xdebug2Driver',
-				'SebastianBergmann\CodeCoverage\Driver\XdebugDriver',
-			];
-
-		foreach ( $xdebug_candidates as $xdebug_class ) {
-			if ( class_exists( $xdebug_class ) ) {
-				/** @var \SebastianBergmann\CodeCoverage\Driver\Driver $driver */
-				$driver = new $xdebug_class( $filter );
-				return $driver;
-			}
 		}
 
 		$legacy_xdebug_class = $driver_classes['xdebug_legacy'] ?? Xdebug::class;
@@ -734,10 +724,11 @@ class FeatureContext implements Context, LegacyAnnotations {
 			return;
 		}
 
-		$source_dir                 = self::$coverage_run_dir;
-		$filter_file                = self::$coverage_filter_file;
-		self::$coverage_run_dir     = null;
-		self::$coverage_filter_file = null;
+		$source_dir                  = self::$coverage_run_dir;
+		$filter_file                 = self::$coverage_filter_file;
+		self::$coverage_run_dir      = null;
+		self::$coverage_filter_file  = null;
+		self::$process_env_variables = null;
 
 		// Parallel workers each merge the coverage they collected into a report of their own,
 		// as they would otherwise merge, and remove, each other's files while those are written.
@@ -915,10 +906,8 @@ class FeatureContext implements Context, LegacyAnnotations {
 	 * @return array<string, string|int>
 	 */
 	private static function get_process_env_variables(): array {
-		static $env = null;
-
-		if ( null !== $env ) {
-			return $env;
+		if ( null !== self::$process_env_variables ) {
+			return self::$process_env_variables;
 		}
 
 		// Ensure we're using the expected `wp` binary.
@@ -1088,7 +1077,9 @@ class FeatureContext implements Context, LegacyAnnotations {
 			$env['GITHUB_TOKEN'] = $github_token;
 		}
 
-		return $env;
+		self::$process_env_variables = $env;
+
+		return self::$process_env_variables;
 	}
 
 	/**

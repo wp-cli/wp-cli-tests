@@ -246,8 +246,9 @@ if ( $pcov_active && '0' !== $raw_mode ) {
 			require "{$project_dir}/vendor/autoload.php";
 		}
 
+		$driver_class         = 'SebastianBergmann\CodeCoverage\Driver\Driver';
 		$driver_supports_pcov = class_exists( Selector::class )
-			|| class_exists( 'SebastianBergmann\CodeCoverage\Driver\PcovDriver' );
+			|| ( class_exists( $driver_class ) && method_exists( $driver_class, 'forLineCoverage' ) );
 
 		$use_raw = $driver_supports_pcov && (
 			(
@@ -313,29 +314,13 @@ if ( method_exists( $filter, 'includeFiles' ) ) {
 	$filter->addFilesToWhitelist( $files );
 }
 
+$driver_class = 'SebastianBergmann\CodeCoverage\Driver\Driver';
 if ( class_exists( Selector::class ) ) {
 	$driver = ( new Selector() )->forLineCoverage( $filter );
-} elseif ( $pcov_active && class_exists( 'SebastianBergmann\CodeCoverage\Driver\PcovDriver' ) ) {
-	$pcov_driver_class = 'SebastianBergmann\CodeCoverage\Driver\PcovDriver';
-	$driver            = new $pcov_driver_class( $filter );
+} elseif ( class_exists( $driver_class ) && method_exists( $driver_class, 'forLineCoverage' ) ) {
+	$driver = $driver_class::forLineCoverage( $filter );
 } else {
-	$driver = null;
-	foreach (
-		[
-			'SebastianBergmann\CodeCoverage\Driver\Xdebug3Driver',
-			'SebastianBergmann\CodeCoverage\Driver\Xdebug2Driver',
-			'SebastianBergmann\CodeCoverage\Driver\XdebugDriver',
-		] as $xdebug_driver_class
-	) {
-		if ( class_exists( $xdebug_driver_class ) ) {
-			$driver = new $xdebug_driver_class( $filter );
-			break;
-		}
-	}
-
-	if ( null === $driver ) {
-		$driver = new Xdebug();
-	}
+	$driver = new Xdebug();
 }
 
 $coverage = new CodeCoverage( $driver, $filter );
