@@ -1949,6 +1949,7 @@ PHP;
 		}
 
 		if ( getenv( 'WP_CLI_TEST_DEBUG_BEHAT_ENV' ) ) {
+			// phpcs:ignore Generic.PHP.ForbiddenFunctions -- Stops the Behat run, not a command.
 			exit;
 		}
 	}
@@ -2551,6 +2552,7 @@ PHP;
 				echo '  ' . trim( $sql_result['stderr'] ) . \PHP_EOL;
 			}
 			echo 'run `composer prepare-tests` to connect to the database.' . \PHP_EOL;
+			// phpcs:ignore Generic.PHP.ForbiddenFunctions -- Stops the Behat run, not a command.
 			die( $sql_result['exit_code'] );
 		} elseif ( ! empty( $sql_result['stderr'] ) ) {
 			// There is "error" output but not an exit code.

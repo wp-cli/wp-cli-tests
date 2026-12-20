@@ -119,4 +119,10 @@
 	<rule ref="Generic.CodeAnalysis.UnusedFunctionParameter">
 		<exclude-pattern>*/src/Context/templates/*</exclude-pattern>
 	</rule>
+
+	<!-- These are stand-alone scripts run from the command line, outside of WP-CLI,
+		 so they cannot use WP_CLI::halt() to set their exit code. -->
+	<rule ref="Generic.PHP.ForbiddenFunctions">
+		<exclude-pattern>*/utils/*</exclude-pattern>
+	</rule>
 </ruleset>

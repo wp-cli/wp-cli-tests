@@ -123,6 +123,25 @@
 		</properties>
 	</rule>
 
+	<!-- Use WP_CLI::halt() instead of exit/die, so that hooks still run and the exit can be
+		 intercepted, e.g. when a command is run with WP_CLI::runcommand() or in tests.
+		 The sniff also catches exit and die, as it listens for the token of each name.
+		 Setting this property replaces the sniff's own defaults, so those are repeated here.
+		 For legitimate uses, add a `phpcs:ignore Generic.PHP.ForbiddenFunctions` comment.
+		 See: https://github.com/PHPCSStandards/PHP_CodeSniffer/wiki/Customisable-Sniff-Properties -->
+	<rule ref="Generic.PHP.ForbiddenFunctions">
+		<properties>
+			<property name="forbiddenFunctions" type="array">
+				<!-- Defaults of the sniff. -->
+				<element key="sizeof" value="count"/>
+				<element key="delete" value="unset"/>
+				<!-- WP-CLI specific. -->
+				<element key="exit" value="WP_CLI::halt"/>
+				<element key="die" value="WP_CLI::halt"/>
+			</property>
+		</properties>
+	</rule>
+
 	<!-- Allow for silencing errors in combination with a select list of functions.
 		 See: https://github.com/WordPress-Coding-Standards/WordPress-Coding-Standards/wiki/Customizable-sniff-properties#error-silencing-use-build-in-function-whitelist -->
 	<rule ref="WordPress.PHP.NoSilencedErrors">

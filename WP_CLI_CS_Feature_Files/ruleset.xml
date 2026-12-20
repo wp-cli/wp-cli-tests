@@ -57,6 +57,10 @@
 		<exclude name="Universal.Namespaces.DisallowDeclarationWithoutName"/>
 		<exclude name="PSR2.Methods.FunctionClosingBrace"/>
 
+		<!-- A snippet may exit on purpose, e.g. to test how WP-CLI handles a plugin
+			 that does so, and is not command code that should use WP_CLI::halt(). -->
+		<exclude name="Generic.PHP.ForbiddenFunctions"/>
+
 		<!-- A snippet testing error handling is deliberately incomplete. -->
 		<exclude name="Generic.CodeAnalysis.EmptyStatement"/>
 
