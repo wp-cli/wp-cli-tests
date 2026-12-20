@@ -2684,6 +2684,101 @@ PHP
 		);
 	}
 
+	public function test_worker_uses_unique_chunk_output_files_when_detached_child_holds_handle(): void {
+		$this->set_up_temp_project();
+		$work_dir = $this->temp_dir . '/worker-chunk-out-test';
+		mkdir( $work_dir, 0777, true );
+
+		$shared_file = "{$work_dir}/worker-0-shared.scenarios";
+		$chunk0_file = "{$work_dir}/chunk-0.scenarios";
+		$chunk1_file = "{$work_dir}/chunk-1.scenarios";
+		$chunk2_file = "{$work_dir}/chunk-2.scenarios";
+
+		file_put_contents( $shared_file, "features/shared.feature:3\n" );
+		file_put_contents( $chunk0_file, "features/chunk0.feature:3\n" );
+		file_put_contents( $chunk1_file, "features/chunk1.feature:3\n" );
+		file_put_contents( $chunk2_file, "features/chunk2.feature:3\n" );
+
+		$cursor_file = "{$work_dir}/queue.journal";
+		file_put_contents( $cursor_file, '' );
+
+		$out_files_log = "{$work_dir}/observed-out-files.log";
+		$mock_behat    = "{$work_dir}/mock-behat-detached.php";
+		file_put_contents(
+			$mock_behat,
+			<<<'PHP'
+<?php
+$work_dir = $argv[1];
+$log_file = $argv[2];
+$list     = $argv[3];
+$matches  = glob( $work_dir . DIRECTORY_SEPARATOR . 'worker-0-*.out' );
+$names    = array_map( 'basename', is_array( $matches ) ? $matches : [] );
+sort( $names );
+file_put_contents( $log_file, implode( ',', $names ) . "\n", FILE_APPEND );
+
+$contents = trim( (string) file_get_contents( $list ) );
+if ( 'features/chunk0.feature:3' === $contents ) {
+	if ( DIRECTORY_SEPARATOR === '\\' ) {
+		// Mirror FeatureContext::remove_dir_in_background() so a detached child
+		// briefly inherits STDOUT/STDERR handles after this chunk exits.
+		$handle = popen( 'start /B "" cmd /c ping -n 2 127.0.0.1 < NUL > NUL 2>&1', 'r' );
+		if ( false !== $handle ) {
+			pclose( $handle );
+		}
+	} else {
+		exec( 'sleep 1 > /dev/null 2>&1 &' );
+	}
+}
+
+echo "RAN {$contents}\n";
+exit( 0 );
+PHP
+		);
+
+		$config_file = "{$work_dir}/queue-config.json";
+		file_put_contents(
+			$config_file,
+			(string) json_encode(
+				[
+					'base_dir'       => $work_dir,
+					'run_dir'        => $work_dir,
+					'cursor_file'    => $cursor_file,
+					'chunks'         => [ $chunk0_file, $chunk1_file, $chunk2_file ],
+					'shared_file'    => $shared_file,
+					'command_prefix' => [ PHP_BINARY, $mock_behat, $work_dir, $out_files_log ],
+				]
+			)
+		);
+
+		ob_start();
+		$exit_code = wp_cli_tests_run_worker( $config_file, 0 );
+		$output    = (string) ob_get_clean();
+
+		if ( DIRECTORY_SEPARATOR === '\\' ) {
+			// Wait for the detached ping child to exit so tear_down() can remove $work_dir cleanly.
+			sleep( 2 );
+		}
+
+		$this->assertSame( 0, $exit_code, "Worker output:\n{$output}" );
+		$this->assertStringContainsString( 'RAN features/shared.feature:3', $output );
+		$this->assertStringContainsString( 'RAN features/chunk0.feature:3', $output );
+		$this->assertStringContainsString( 'RAN features/chunk1.feature:3', $output );
+		$this->assertStringContainsString( 'RAN features/chunk2.feature:3', $output );
+
+		$observed = array_values( array_filter( explode( "\n", str_replace( "\r\n", "\n", (string) file_get_contents( $out_files_log ) ) ) ) );
+		$this->assertCount( 4, $observed );
+		$this->assertContains( 'worker-0-shared.out', explode( ',', $observed[0] ) );
+		$this->assertContains( 'worker-0-c0.out', explode( ',', $observed[1] ) );
+		$this->assertContains( 'worker-0-c1.out', explode( ',', $observed[2] ) );
+		$this->assertContains( 'worker-0-c2.out', explode( ',', $observed[3] ) );
+
+		$state = json_decode( (string) file_get_contents( "{$work_dir}/worker-0.state.json" ), true );
+		$this->assertIsArray( $state );
+		$this->assertSame( 4, $state['chunks'] );
+		$this->assertSame( 4, $state['scenarios'] );
+		$this->assertSame( [], $state['failed'] );
+	}
+
 	public function test_worker_fails_on_queue_error_and_missing_chunk(): void {
 		$this->set_up_temp_project();
 		$work_dir = $this->temp_dir . '/worker-error-test';
