@@ -568,7 +568,8 @@ function wp_cli_tests_run_behat_capturing( array $args ) {
 		}
 		$log_handle = fopen( $tmp_file, 'wb' );
 		if ( false === $log_handle ) {
-			unlink( $tmp_file );
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup.
+			@unlink( $tmp_file );
 			return [
 				'exit_code' => 1,
 				'output'    => '',
@@ -585,7 +586,8 @@ function wp_cli_tests_run_behat_capturing( array $args ) {
 		);
 		fclose( $log_handle );
 		if ( ! is_resource( $proc ) ) {
-			unlink( $tmp_file );
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup.
+			@unlink( $tmp_file );
 			return [
 				'exit_code' => 1,
 				'output'    => '',
@@ -594,7 +596,8 @@ function wp_cli_tests_run_behat_capturing( array $args ) {
 		$exit_code = proc_close( $proc );
 		$captured  = is_file( $tmp_file ) ? (string) file_get_contents( $tmp_file ) : '';
 		if ( is_file( $tmp_file ) ) {
-			unlink( $tmp_file );
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup on Windows when a detached child still holds an inherited handle.
+			@unlink( $tmp_file );
 		}
 		if ( '' !== $captured ) {
 			fwrite( STDOUT, $captured );
@@ -1664,6 +1667,10 @@ function wp_cli_tests_run_worker_chunk( array $command_prefix, $scenario_file, $
 	fclose( $log_handle );
 
 	if ( ! is_resource( $proc ) ) {
+		if ( is_file( $chunk_output_file ) ) {
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup.
+			@unlink( $chunk_output_file );
+		}
 		return [
 			'exit_code' => 1,
 			'output'    => '',
@@ -1673,7 +1680,11 @@ function wp_cli_tests_run_worker_chunk( array $command_prefix, $scenario_file, $
 	$exit_code = proc_close( $proc );
 	$output    = is_file( $chunk_output_file ) ? (string) file_get_contents( $chunk_output_file ) : '';
 	if ( is_file( $chunk_output_file ) ) {
-		unlink( $chunk_output_file );
+		// On Windows, a detached background child (such as async directory cleanup) may briefly
+		// hold an inherited handle after Behat exits; suppress warnings since the parent cleans
+		// up $run_dir on shutdown.
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup.
+		@unlink( $chunk_output_file );
 	}
 
 	return [
@@ -1711,8 +1722,7 @@ function wp_cli_tests_run_worker( $config_file, $worker_index ) {
 		? rtrim( $base_dir, '/\\' ) . DIRECTORY_SEPARATOR . "worker-{$worker_index}"
 		: null;
 
-	$state_file        = rtrim( $run_dir, '/\\' ) . DIRECTORY_SEPARATOR . "worker-{$worker_index}.state.json";
-	$chunk_output_file = rtrim( $run_dir, '/\\' ) . DIRECTORY_SEPARATOR . "worker-{$worker_index}-chunk.out";
+	$state_file = rtrim( $run_dir, '/\\' ) . DIRECTORY_SEPARATOR . "worker-{$worker_index}.state.json";
 
 	$exit_code       = 0;
 	$chunks_run      = 0;
@@ -1744,9 +1754,9 @@ function wp_cli_tests_run_worker( $config_file, $worker_index ) {
 		$command_prefix,
 		$coverage_prefix,
 		$allow_empty_chunks,
+		$run_dir,
 		$worker_index,
 		$worker_tmp,
-		$chunk_output_file,
 		&$exit_code,
 		&$chunks_run,
 		&$executed_chunks,
@@ -1761,9 +1771,14 @@ function wp_cli_tests_run_worker( $config_file, $worker_index ) {
 			return;
 		}
 
-		$coverage_id = "{$coverage_prefix}worker-{$worker_index}-{$chunk_suffix}";
-		$result      = wp_cli_tests_run_worker_chunk( $command_prefix, $scenario_file, $coverage_id, $chunk_output_file, $worker_tmp );
-		$chunk_code  = $result['exit_code'];
+		// Use a distinct output file per chunk: on Windows, a detached child spawned during
+		// a scenario (such as async directory cleanup) can briefly keep an inherited handle
+		// to the previous chunk's output file after unlink(), leaving that path in NTFS
+		// DELETE_PENDING state where reopening the same filename fails with Permission denied.
+		$chunk_output_file = rtrim( $run_dir, '/\\' ) . DIRECTORY_SEPARATOR . "worker-{$worker_index}-{$chunk_suffix}.out";
+		$coverage_id       = "{$coverage_prefix}worker-{$worker_index}-{$chunk_suffix}";
+		$result            = wp_cli_tests_run_worker_chunk( $command_prefix, $scenario_file, $coverage_id, $chunk_output_file, $worker_tmp );
+		$chunk_code        = $result['exit_code'];
 
 		if ( 0 !== $chunk_code && $allow_empty_chunks && wp_cli_tests_is_filtered_empty_chunk( $result['output'], $scenario_file ) ) {
 			$chunk_code = 0;
