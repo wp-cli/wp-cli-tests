@@ -28,38 +28,39 @@ rules:
   - WP_CLI\Tests\PHPStan\TestCaseParentRule
 
 parameters:
-  dynamicConstantNames:
-    - FOO
   WPCompat:
     pluginFile: null
     # Oldest WordPress version supported by WP-CLI.
     requiresAtLeast: '4.9'
   strictRules:
     allRules: false
-    disallowedLooseComparison: false
-    booleansInConditions: false
-    uselessCast: false
-    requireParentConstructorCall: false
-    disallowedConstructs: false
-    overwriteVariablesWithLoop: false
-    closureUsesThis: false
-    matchingInheritedMethodNames: false
-    numericOperandsInArithmeticOperators: false
-    strictCalls: false
-    switchConditionsMatchingType: false
-    noVariableVariables: false
-    strictArrayFilter: false
-    booleansInLoopConditions: false
-    disallowedBacktick: false
-    disallowedEmpty: false
-    disallowedImplicitArrayCreation: false
-    disallowedShortTernary: false
-    strictFunctionCalls: false
-    dynamicCallOnStaticMethod: false
-    illegalConstructorMethodCall: false
+    disallowedLooseComparison: %strictRules.allRules%
+    booleansInConditions: %strictRules.allRules%
+    booleansInLoopConditions!: [%strictRules.allRules%, %featureToggles.bleedingEdge%]
+    uselessCast: %strictRules.allRules%
+    requireParentConstructorCall: %strictRules.allRules%
+    disallowedBacktick: %strictRules.allRules%
+    disallowedEmpty: %strictRules.allRules%
+    disallowedImplicitArrayCreation: %strictRules.allRules%
+    disallowedShortTernary: %strictRules.allRules%
+    overwriteVariablesWithLoop: %strictRules.allRules%
+    closureUsesThis: %strictRules.allRules%
+    matchingInheritedMethodNames: %strictRules.allRules%
+    numericOperandsInArithmeticOperators: %strictRules.allRules%
+    strictFunctionCalls: %strictRules.allRules%
+    dynamicCallOnStaticMethod: %strictRules.allRules%
+    switchConditionsMatchingType: %strictRules.allRules%
+    noVariableVariables: %strictRules.allRules%
+    strictArrayFilter: %strictRules.allRules%
+    illegalConstructorMethodCall: %strictRules.allRules%
+    # Kept for phpstan-strict-rules 1.x compatibility (unused in 2.x).
+    disallowedConstructs: %strictRules.allRules%
+    strictCalls: %strictRules.allRules%
 
 # Add the schemas from phpstan-strict-rules and wp-compat so they're available without
-# loading the extensions and the above configuration works.
+# loading the extensions and the above configuration works. Because this replaces
+# phpstan-strict-rules' own schema, both 1.x (disallowedConstructs, strictCalls) and
+# 2.x keys are listed while phpstan-strict-rules ^1.6 remains supported.
 parametersSchema:
   WPCompat: structure([
     pluginFile: schema(string(), nullable())
