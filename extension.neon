@@ -28,6 +28,11 @@ rules:
   - WP_CLI\Tests\PHPStan\TestCaseParentRule
 
 parameters:
+  checkUninitializedProperties: true
+  checkTooWideParameterOutInProtectedAndPublicMethods: true
+  checkTooWideReturnTypesInProtectedAndPublicMethods: true
+  reportNonIntStringArrayKey: true
+  reportAlwaysTrueInLastCondition: true
   WPCompat:
     pluginFile: null
     # Oldest WordPress version supported by WP-CLI.
@@ -37,22 +42,22 @@ parameters:
     disallowedLooseComparison: %strictRules.allRules%
     booleansInConditions: %strictRules.allRules%
     booleansInLoopConditions!: [%strictRules.allRules%, %featureToggles.bleedingEdge%]
-    uselessCast: %strictRules.allRules%
+    uselessCast: true
     requireParentConstructorCall: %strictRules.allRules%
-    disallowedBacktick: %strictRules.allRules%
+    disallowedBacktick: true
     disallowedEmpty: %strictRules.allRules%
-    disallowedImplicitArrayCreation: %strictRules.allRules%
+    disallowedImplicitArrayCreation: true
     disallowedShortTernary: %strictRules.allRules%
-    overwriteVariablesWithLoop: %strictRules.allRules%
-    closureUsesThis: %strictRules.allRules%
-    matchingInheritedMethodNames: %strictRules.allRules%
-    numericOperandsInArithmeticOperators: %strictRules.allRules%
-    strictFunctionCalls: %strictRules.allRules%
+    overwriteVariablesWithLoop: true
+    closureUsesThis: true
+    matchingInheritedMethodNames: true
+    numericOperandsInArithmeticOperators: true
+    strictFunctionCalls: true
     dynamicCallOnStaticMethod: %strictRules.allRules%
-    switchConditionsMatchingType: %strictRules.allRules%
+    switchConditionsMatchingType: true
     noVariableVariables: %strictRules.allRules%
     strictArrayFilter: %strictRules.allRules%
-    illegalConstructorMethodCall: %strictRules.allRules%
+    illegalConstructorMethodCall: true
     # Kept for phpstan-strict-rules 1.x compatibility (unused in 2.x).
     disallowedConstructs: %strictRules.allRules%
     strictCalls: %strictRules.allRules%
@@ -62,6 +67,9 @@ parameters:
 # phpstan-strict-rules' own schema, both 1.x (disallowedConstructs, strictCalls) and
 # 2.x keys are listed while phpstan-strict-rules ^1.6 remains supported.
 parametersSchema:
+  # Added in PHPStan 2.x; declared here so PHPStan 1.12 accepts them cleanly.
+  checkTooWideParameterOutInProtectedAndPublicMethods: bool()
+  reportNonIntStringArrayKey: bool()
   WPCompat: structure([
     pluginFile: schema(string(), nullable())
     requiresAtLeast: schema(string(), nullable())
