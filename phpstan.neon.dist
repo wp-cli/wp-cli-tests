@@ -5,6 +5,7 @@ parameters:
   paths:
     - src
     - tests
+    - utils
   excludePaths:
     - tests/data
     # Templates are copied into the test run directory and executed by the
@@ -13,15 +14,15 @@ parameters:
     # Generated, and declaring the interface that src/Context/LegacyAnnotations.php
     # declares empty where the attributes are read.
     - src/Context/legacy
+    # WordPress < 4.7 polyfills copied as a mu-plugin into test WP installs,
+    # redeclaring core functions for downgraded WordPress versions.
+    - utils/polyfills.php
   scanDirectories:
     - vendor/wp-cli/wp-cli
     - vendor/phpunit/php-code-coverage
     - vendor/behat/behat
   scanFiles:
     - tests/phpstan/scan-files.php
-    - utils/behat-parallel.php
-    - utils/generate-coverage.php
-    - utils/generate-legacy-annotations.php
   treatPhpDocTypesAsCertain: false
   dynamicConstantNames:
     - WP_DEBUG

@@ -88,6 +88,7 @@ function render_block( array $block ) {
 function get_parse_error( $source ) {
 	try {
 		// The tokens are of no interest here, only whether the source parses at all.
+		// @phpstan-ignore function.resultUnused (Called with TOKEN_PARSE solely to throw ParseError on invalid syntax.)
 		token_get_all( $source, TOKEN_PARSE );
 	} catch ( ParseError $exception ) {
 		return $exception->getMessage();
@@ -268,7 +269,7 @@ function extract_feature_php( $source_dir, $target_dir ) {
 		}
 
 		foreach ( $found as $block ) {
-			$source = render_block( $block );
+			$source = \WP_CLI\Tests\render_block( $block );
 			$error  = get_parse_error( $source );
 
 			if ( null !== $error ) {
@@ -552,7 +553,7 @@ if ( ! function_exists( 'token_get_all' ) ) {
 	exit( 1 );
 }
 
-$wp_cli_tests_args   = array_slice( $argv, 1 );
+$wp_cli_tests_args   = array_slice( $argv ?? [], 1 );
 $wp_cli_tests_action = array_shift( $wp_cli_tests_args );
 
 if ( 'extract' === $wp_cli_tests_action && 2 === count( $wp_cli_tests_args ) ) {

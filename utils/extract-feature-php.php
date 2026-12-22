@@ -357,7 +357,7 @@ if ( ! isset( $argv[0] ) || false === realpath( $argv[0] ) || realpath( $argv[0]
 	return;
 }
 
-$wp_cli_tests_args   = array_slice( $argv, 1 );
+$wp_cli_tests_args   = array_slice( $argv ?? [], 1 );
 $wp_cli_tests_action = 'extract';
 
 // Only treat the first argument as an action if it actually is one, so that

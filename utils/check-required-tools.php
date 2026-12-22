@@ -109,7 +109,7 @@ function wp_cli_tests_check_feature( $file ) {
 	return $problems;
 }
 
-$paths = array_slice( $argv, 1 );
+$paths = array_slice( $argv ?? [], 1 );
 if ( ! $paths ) {
 	$paths = [ 'features' ];
 }

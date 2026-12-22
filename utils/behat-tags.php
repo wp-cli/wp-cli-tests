@@ -53,6 +53,15 @@ function find_feature_files( $features_folder = 'features' ) {
 	return $files;
 }
 
+/**
+ * Collect version-based tags that should be skipped for the current version.
+ *
+ * @param string                                                              $prefix          Tag prefix without the leading `@` or trailing `-`.
+ * @param string                                                              $current         Current version string.
+ * @param '<'|'lt'|'<='|'le'|'>'|'gt'|'>='|'ge'|'=='|'='|'eq'|'!='|'<>'|'ne' $operator        Comparison operator passed to version_compare().
+ * @param string                                                              $features_folder The folder where the feature files are located.
+ * @return list<string>
+ */
 function version_tags(
 	$prefix,
 	$current,
@@ -87,6 +96,11 @@ function version_tags(
 	return $skip_tags;
 }
 
+/**
+ * Detect the database type and version from Docker settings or the DB client.
+ *
+ * @return array{type: 'mysql'|'mariadb', version: string}
+ */
 function get_db_type_and_version() {
 	// Docker workers run their own database server of the given image, so it decides.
 	$docker_db = getenv( 'WP_CLI_TEST_DOCKER_DB' );
@@ -175,6 +189,11 @@ function get_db_type_and_version() {
 	);
 }
 
+/**
+ * Get the detected database version string.
+ *
+ * @return string
+ */
 function get_db_version() {
 	$db_info = get_db_type_and_version();
 	return $db_info['version'];
@@ -328,7 +347,12 @@ switch ( $db_type ) {
 		break;
 }
 
-# Require PHP extension, eg 'imagick'.
+/**
+ * Require PHP extension, eg 'imagick'.
+ *
+ * @param string $features_folder The folder where the feature files are located.
+ * @return list<string>
+ */
 function extension_tags( $features_folder = 'features' ) {
 	$extension_tags = array();
 	$feature_files  = find_feature_files( $features_folder );
@@ -359,7 +383,7 @@ function extension_tags( $features_folder = 'features' ) {
  * An array of tags for excluding tests based on the operating system.
  *
  * @param string $features_folder The folder where the feature files are located.
- * @return array
+ * @return list<string>
  */
 function os_tags( $features_folder = 'features' ) {
 	$os_tags       = array();
@@ -438,7 +462,7 @@ function command_available( $command ) {
  * Tags for requirements on the environment beyond PHP extensions: commands, network access and opcache settings.
  *
  * @param string $features_folder The folder where the feature files are located.
- * @return array
+ * @return list<string>
  */
 function environment_tags( $features_folder = 'features' ) {
 	$skip_tags = array();
@@ -484,6 +508,7 @@ function environment_tags( $features_folder = 'features' ) {
  * Warn about requirement tags that the test framework does not know, and which therefore never filter anything.
  *
  * @param string $features_folder The folder where the feature files are located.
+ * @return void
  */
 function warn_about_unknown_requirement_tags( $features_folder = 'features' ) {
 	$known = '/^@(require-(wp|php|mysql|mariadb)-[0-9.]+|less-than-(wp|php|mysql|mariadb)-[0-9.]+|require-(mysql|mariadb|sqlite|mysql-or-mariadb|object-cache|wp-stable|mysql-socket|composer|download|opcache-save-comments|windows|macos|linux)|require-(extension|bin)-[A-Za-z0-9_.+-]+)$/';
@@ -557,8 +582,8 @@ function scenarios_with_tags( $features_folder = 'features' ) {
 /**
  * Describe why scenarios carrying a skip tag are not run.
  *
- * @param string $tag     The tag, without the leading tilde.
- * @param array  $context What the environment provides: wp, php, db and os.
+ * @param string                                                $tag     The tag, without the leading tilde.
+ * @param array{wp: string, php: string, db: string, os: string} $context What the environment provides: wp, php, db and os.
  * @return array{0: bool, 1: string} Whether the environment lacks something, and the reason.
  */
 function describe_skip_tag( $tag, $context ) {
@@ -623,9 +648,9 @@ function describe_skip_tag( $tag, $context ) {
  * Scenarios that the environment cannot run are listed separately from the ones that are
  * not part of the configuration being tested, such as another database or WordPress version.
  *
- * @param array<string> $skip_tags
- * @param string        $features_folder
- * @param array         $context
+ * @param array<string>                                         $skip_tags
+ * @param string                                                $features_folder
+ * @param array{wp: string, php: string, db: string, os: string} $context
  * @return int Number of scenarios left out because the environment lacks something.
  */
 function report_filtered_scenarios( $skip_tags, $features_folder, $context ) {

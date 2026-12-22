@@ -237,6 +237,7 @@ function wp_cli_tests_docker_should_skip_for_cost( array $scenarios, $min_cost =
  * Report that Docker cannot be used, and fail if it is required.
  *
  * @param string $reason
+ * @return void
  */
 function wp_cli_tests_without_docker( $reason ) {
 	if ( 'force' === wp_cli_tests_docker_mode() ) {
@@ -254,8 +255,11 @@ function wp_cli_tests_without_docker( $reason ) {
  * so run-behat-tests has to make them again for the host.
  *
  * @param array<string>      $user_args
- * @param array<string>|null $rerun_paths Scenarios of a rerun, which are put back for it.
- * @param array<string>|null $shard_paths Pre-selected scenarios of a shard, preserved across fallback.
+ * @param array<string>|null $rerun_paths        Scenarios of a rerun, which are put back for it.
+ * @param array<string>|null $shard_paths        Pre-selected scenarios of a shard, preserved across fallback.
+ * @param string             $rerun_flag         Rerun flag to re-append when restoring rerun paths.
+ * @param string             $initial_behat_tags Original runner-generated --tags argument, if any.
+ * @return never
  */
 function wp_cli_tests_restart_without_docker( array $user_args, $rerun_paths, $shard_paths = null, $rerun_flag = '--rerun', $initial_behat_tags = '' ) {
 	if ( null !== $rerun_paths ) {
@@ -494,6 +498,7 @@ function wp_cli_tests_normalize_exit_code( $code ) {
  * `cmd.exe /c` does not strip quotes or mangle special characters.
  *
  * @param array<string> $args
+ * @return never
  */
 function wp_cli_tests_run_behat_and_exit( array $args ) {
 	// Pass an empty descriptor spec so the child inherits stdin/stdout/stderr
@@ -512,7 +517,7 @@ function wp_cli_tests_run_behat_and_exit( array $args ) {
  * @return Parser
  */
 function wp_cli_tests_gherkin_parser() {
-	if ( method_exists( CachedArrayKeywords::class, 'withDefaultKeywords' ) ) {
+	if ( is_callable( [ CachedArrayKeywords::class, 'withDefaultKeywords' ] ) ) {
 		$keywords = CachedArrayKeywords::withDefaultKeywords();
 	} else {
 		// Older versions of behat/gherkin ship the keywords file in their root folder.
@@ -524,6 +529,40 @@ function wp_cli_tests_gherkin_parser() {
 	}
 
 	return new Parser( new Lexer( $keywords ) );
+}
+
+/**
+ * Get the scenarios of a feature, hoisting any nested inside Rule nodes.
+ *
+ * Newer versions of behat/gherkin deprecate FeatureNode::getScenarios() in
+ * favor of getExecutableChildren(), while older versions only have getScenarios().
+ *
+ * @param FeatureNode $feature
+ * @return list<ScenarioInterface>
+ */
+function wp_cli_tests_feature_scenarios( FeatureNode $feature ) {
+	$get_scenarios = [ $feature, 'getScenarios' ];
+	if ( ! is_callable( [ $feature, 'getExecutableChildren' ] ) ) {
+		/** @var array<ScenarioInterface> $scenarios */
+		$scenarios = call_user_func( $get_scenarios );
+		return array_values( $scenarios );
+	}
+
+	$scenarios = [];
+	foreach ( $feature->getExecutableChildren() as $child ) {
+		if ( $child instanceof ScenarioInterface ) {
+			$scenarios[] = $child;
+		} elseif ( is_callable( [ $child, 'getExecutableChildren' ] ) ) {
+			foreach ( $child->getExecutableChildren() as $scenario ) {
+				if ( is_callable( [ $scenario, 'extractFromRule' ] ) ) {
+					$scenario = $scenario->extractFromRule( $child );
+				}
+				$scenarios[] = $scenario;
+			}
+		}
+	}
+
+	return $scenarios;
 }
 
 /**
@@ -838,7 +877,7 @@ function wp_cli_tests_collect_matching_paths( $features_folder, $tags ) {
 			continue;
 		}
 
-		foreach ( $feature->getScenarios() as $scenario ) {
+		foreach ( wp_cli_tests_feature_scenarios( $feature ) as $scenario ) {
 			/** @var ScenarioInterface $scenario */
 			if ( $scenario instanceof \Behat\Gherkin\Node\OutlineNode ) {
 				$examples = $scenario->getExamples();
@@ -1141,7 +1180,7 @@ function wp_cli_tests_collect_scenarios( $features_folder, $tags ) {
 		$background_steps = $feature->hasBackground() ? $feature->getBackground()->getSteps() : [];
 		$background       = wp_cli_tests_steps_text( $background_steps );
 
-		foreach ( $feature->getScenarios() as $scenario ) {
+		foreach ( wp_cli_tests_feature_scenarios( $feature ) as $scenario ) {
 			/** @var ScenarioInterface $scenario */
 			$matching_examples = null;
 			if ( $scenario instanceof \Behat\Gherkin\Node\OutlineNode ) {
@@ -1213,7 +1252,7 @@ function wp_cli_tests_collect_cost_map( $features_folder ) {
 
 		$background_steps = $feature->hasBackground() ? $feature->getBackground()->getSteps() : [];
 
-		foreach ( $feature->getScenarios() as $scenario ) {
+		foreach ( wp_cli_tests_feature_scenarios( $feature ) as $scenario ) {
 			/** @var ScenarioInterface $scenario */
 			if ( $scenario instanceof \Behat\Gherkin\Node\OutlineNode ) {
 				$examples = $scenario->getExamples();
@@ -1546,6 +1585,7 @@ function wp_cli_tests_is_filtered_empty_chunk( $output, $scenario_file = null ) 
  *
  * @param string $path
  * @param string $contents
+ * @return void
  */
 function wp_cli_tests_write_file_or_exit( $path, $contents ) {
 	$written = file_put_contents( $path, $contents );
@@ -1559,6 +1599,7 @@ function wp_cli_tests_write_file_or_exit( $path, $contents ) {
  * Recursively remove a temporary run directory (best effort).
  *
  * @param string $dir
+ * @return void
  */
 function wp_cli_tests_remove_dir( $dir ) {
 	if ( ! is_dir( $dir ) ) {
@@ -2291,6 +2332,8 @@ function wp_cli_tests_process_exists( $pid ) {
  *
  * Only containers labelled by a run whose process is gone are removed, so runs that are still
  * going keep theirs, as do containers this script did not start.
+ *
+ * @return void
  */
 function wp_cli_tests_docker_remove_abandoned() {
 	exec( 'docker ps -a --filter label=wp-cli-tests.owner --format ' . escapeshellarg( '{{.ID}} {{.Label "wp-cli-tests.owner"}}' ) . ' 2>/dev/null', $lines, $exit_code );
@@ -2425,6 +2468,7 @@ function wp_cli_tests_docker_worker_command( $name, $php_image, $db_image, array
  * Main entry point for the parallel Behat runner.
  *
  * @param array<string> $argv Command-line arguments.
+ * @return never
  */
 function wp_cli_tests_behat_parallel_main( array $argv ) {
 	if ( isset( $argv[1] ) && '--worker' === $argv[1] ) {
@@ -2841,6 +2885,7 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 		mkdir( $base_dir, 0777, true );
 	}
 
+	/** @var list<string> $containers */
 	$containers = [];
 	$mounts     = [];
 	if ( $docker ) {

@@ -307,7 +307,6 @@ class TestBehatTags extends TestCase {
 		ob_end_clean();
 		putenv( false === $env_features_folder ? 'BEHAT_FEATURES_FOLDER' : "BEHAT_FEATURES_FOLDER=$env_features_folder" );
 
-		// @phpstan-ignore-next-line
 		$db_version         = get_db_version();
 		$minimum_db_version = $db_version . '.1';
 
