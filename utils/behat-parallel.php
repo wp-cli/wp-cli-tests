@@ -1947,8 +1947,11 @@ function wp_cli_tests_docker_db_options( $image ) {
 	// Throwaway databases do not need to wait for their writes to reach the disk.
 	$options = '--innodb-flush-log-at-trx-commit=0 --sync-binlog=0';
 
-	if ( preg_match( '/^mysql:(\d+)\.(\d+)/', $image, $matches ) && (int) $matches[1] >= 8 ) {
-		$options .= version_compare( "{$matches[1]}.{$matches[2]}", '8.4', '>=' )
+	// MySQL 8.0-8.3 use default_authentication_plugin, and 8.4 requires loading
+	// mysql_native_password explicitly. MySQL 9.0 removed mysql_native_password
+	// altogether and uses caching_sha2_password by default.
+	if ( preg_match( '/^mysql:(\d+)\.(\d+)/', $image, $matches ) && 8 === (int) $matches[1] ) {
+		$options .= (int) $matches[2] >= 4
 			? ' --mysql-native-password=ON --authentication-policy=mysql_native_password'
 			: ' --default-authentication-plugin=mysql_native_password';
 	}

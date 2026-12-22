@@ -104,6 +104,25 @@ class TestBehatParallel extends TestCase {
 		$this->assertSame( 2500, wp_cli_tests_docker_min_cost() );
 	}
 
+	public function test_docker_db_options(): void {
+		$base   = '--innodb-flush-log-at-trx-commit=0 --sync-binlog=0';
+		$legacy = $base . ' --default-authentication-plugin=mysql_native_password';
+		$native = $base . ' --mysql-native-password=ON --authentication-policy=mysql_native_password';
+
+		$this->assertSame( $base, wp_cli_tests_docker_db_options( 'mysql:5.6' ) );
+		$this->assertSame( $base, wp_cli_tests_docker_db_options( 'mysql:5.7' ) );
+		$this->assertSame( $legacy, wp_cli_tests_docker_db_options( 'mysql:8.0' ) );
+		$this->assertSame( $legacy, wp_cli_tests_docker_db_options( 'mysql:8.3' ) );
+		$this->assertSame( $native, wp_cli_tests_docker_db_options( 'mysql:8.4' ) );
+		$this->assertSame( $native, wp_cli_tests_docker_db_options( 'mysql:8.4.13' ) );
+		$this->assertSame( $base, wp_cli_tests_docker_db_options( 'mysql:9.0' ) );
+		$this->assertSame( $base, wp_cli_tests_docker_db_options( 'mysql:9.7' ) );
+		$this->assertSame( $base, wp_cli_tests_docker_db_options( 'mysql:26.10' ) );
+		$this->assertSame( $base, wp_cli_tests_docker_db_options( 'mariadb:10.11' ) );
+		$this->assertSame( $base, wp_cli_tests_docker_db_options( 'mariadb:11.4' ) );
+		$this->assertSame( $base, wp_cli_tests_docker_db_options( 'mariadb:12.3' ) );
+	}
+
 	public function test_scenarios_cost_sums_scenario_costs(): void {
 		require_once dirname( __DIR__, 2 ) . '/utils/behat-parallel.php';
 
