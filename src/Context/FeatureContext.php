@@ -3430,7 +3430,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 
 			foreach ( $uncached_slugs as $slug ) {
 				if ( is_dir( "$target_dir/$slug" ) ) {
-					self::store_in_extension_cache( "$target_dir/$slug", self::get_extension_cache_path( $type, $slug, (string) $flags ) );
+					self::store_in_extension_cache( "$target_dir/$slug", self::get_extension_cache_path( $type, $slug, $flags ) );
 				}
 
 				$parent = 'theme' === $type && is_dir( "$target_dir/$slug" ) ? self::get_parent_theme( "$target_dir/$slug" ) : '';
@@ -4144,7 +4144,8 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		$tops = array_slice( self::$scenario_run_times, 0, self::$num_top_scenarios, true );
 
 		$scenario_runtime_callback = static function ( $k, $v, $i ) {
-			return sprintf( ' %3d. %7.3f %s', $i + 1, round( $v, 3 ), substr( $k, strpos( $k, ' ' ) + 1 ) );
+			$space = strpos( $k, ' ' );
+			return sprintf( ' %3d. %7.3f %s', $i + 1, round( $v, 3 ), false !== $space ? substr( $k, $space + 1 ) : $k );
 		};
 
 		$log .= PHP_EOL . 'Top ' . self::$num_top_scenarios . ' (of ' . self::$scenario_count . ") scenario run times for '$suite'";

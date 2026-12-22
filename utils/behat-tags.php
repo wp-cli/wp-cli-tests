@@ -669,36 +669,37 @@ function report_filtered_scenarios( $skip_tags, $features_folder, $context ) {
 	}
 
 	$sections = array(
-		true  => array(),
-		false => array(),
+		'missing'  => array(),
+		'excluded' => array(),
 	);
 	$missing  = 0;
 	$total    = 0;
 
 	foreach ( $groups as $tag => $paths ) {
-		list( $lacks, $reason ) = describe_skip_tag( $tag, $context );
-		$sections[ $lacks ][]   = array( $tag, $reason, $paths );
-		$total                 += count( $paths );
+		list( $lacks, $reason )     = describe_skip_tag( $tag, $context );
+		$section_key                = $lacks ? 'missing' : 'excluded';
+		$sections[ $section_key ][] = array( $tag, $reason, $paths );
+		$total                     += count( $paths );
 		if ( $lacks ) {
 			$missing += count( $paths );
 		}
 	}
 
 	$titles = array(
-		true  => 'Not available in this environment',
-		false => 'Not part of this configuration',
+		'missing'  => 'Not available in this environment',
+		'excluded' => 'Not part of this configuration',
 	);
 
 	$text     = sprintf( "Not running %d of %d scenarios:\n", $total, count( $scenarios ) );
 	$markdown = sprintf( "### Behat: %d of %d scenarios not run\n", $total, count( $scenarios ) );
 
-	foreach ( array( true, false ) as $lacks ) {
-		if ( ! $sections[ $lacks ] ) {
+	foreach ( array( 'missing', 'excluded' ) as $group_key ) {
+		if ( ! $sections[ $group_key ] ) {
 			continue;
 		}
-		$text     .= "  {$titles[ $lacks ]}:\n";
-		$markdown .= "\n**{$titles[ $lacks ]}**\n\n";
-		foreach ( $sections[ $lacks ] as $section ) {
+		$text     .= "  {$titles[ $group_key ]}:\n";
+		$markdown .= "\n**{$titles[ $group_key ]}**\n\n";
+		foreach ( $sections[ $group_key ] as $section ) {
 			list( $tag, $reason, $paths ) = $section;
 
 			$text     .= sprintf( "    %s, as %s: %s\n", $tag, $reason, implode( ', ', $paths ) );

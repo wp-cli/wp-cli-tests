@@ -578,7 +578,7 @@ PHP;
 
 				$decoded = explode( "\n", $stdout );
 				$this->assertCount( 2, $decoded, "Unexpected output: {$stdout} (stderr: {$stderr})" );
-				$this->assertSame( $isolated_real, realpath( (string) $decoded[0] ), "Child PHP resolved '{$decoded[0]}' instead of '{$isolated_real}'." );
+				$this->assertSame( $isolated_real, realpath( $decoded[0] ), "Child PHP resolved '{$decoded[0]}' instead of '{$isolated_real}'." );
 				$this->assertSame( 'wp-cli-scan-marker', $decoded[1], 'Original PHP_INI_SCAN_DIR from XDEBUG_HANDLER_SETTINGS must be preserved.' );
 			} finally {
 				if ( $blocked_created && is_dir( $blocked_scan_dir ) ) {

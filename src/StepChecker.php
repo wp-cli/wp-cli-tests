@@ -61,8 +61,9 @@ final class StepChecker {
 			}
 
 			$takes_next = in_array( $arg, self::VALUE_OPTIONS, true ) && $i + 1 < $count;
-			$value      = $takes_next ? $args[ $i + 1 ] : (string) substr( $arg, (int) strpos( $arg, '=' ) + 1 );
-			$option     = $takes_next || false === strpos( $arg, '=' ) ? $arg : substr( $arg, 0, (int) strpos( $arg, '=' ) );
+			$parts      = explode( '=', $arg, 2 );
+			$value      = $takes_next ? $args[ $i + 1 ] : ( $parts[1] ?? '' );
+			$option     = $takes_next ? $arg : $parts[0];
 
 			if ( preg_match( '/^(?:-[cps]|--config(?:=|$)|--profile(?:=|$)|--suite(?:=|$))/', $arg ) ) {
 				$selects_config = true;

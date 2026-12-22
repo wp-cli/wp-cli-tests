@@ -53,7 +53,7 @@ class TestLegacyAnnotations extends TestCase {
 
 		$this->assertNotEmpty( $files );
 
-		foreach ( (array) $files as $file ) {
+		foreach ( $files as $file ) {
 			foreach ( (array) file( $file, FILE_IGNORE_NEW_LINES ) as $number => $line ) {
 				$line = trim( (string) $line );
 

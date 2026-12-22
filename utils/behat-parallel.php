@@ -2619,16 +2619,16 @@ function wp_cli_tests_behat_parallel_main( array $argv ) {
 	// Options that take a value as the next argument have to be told apart from paths.
 	$selects_scenarios = false;
 	$takes_value       = false;
-	foreach ( $user_args as $arg ) {
+	foreach ( $user_args as $user_arg ) {
 		if ( $takes_value ) {
 			$takes_value = false;
 			continue;
 		}
-		if ( in_array( $arg, [ '--format', '-f', '--out', '-o', '--format-settings', '--tags', '--tag-expression', '--role', '--suite', '-s', '--profile', '-p', '--config', '-c', '--lang' ], true ) ) {
+		if ( in_array( $user_arg, [ '--format', '-f', '--out', '-o', '--format-settings', '--tags', '--tag-expression', '--role', '--suite', '-s', '--profile', '-p', '--config', '-c', '--lang' ], true ) ) {
 			$takes_value = true;
-		} elseif ( 0 === strpos( $arg, '--tags=' ) || 0 === strpos( $arg, '--tag-expression=' ) || 0 === strpos( $arg, '--role=' ) || 0 === strpos( $arg, '--suite=' ) ) {
+		} elseif ( 0 === strpos( $user_arg, '--tags=' ) || 0 === strpos( $user_arg, '--tag-expression=' ) || 0 === strpos( $user_arg, '--role=' ) || 0 === strpos( $user_arg, '--suite=' ) ) {
 			continue;
-		} elseif ( '' === $arg || '-' !== $arg[0] || in_array( $arg, [ '--rerun', '--rerun-only' ], true ) || 0 === strpos( $arg, '--name' ) || '-n' === $arg ) {
+		} elseif ( '' === $user_arg || '-' !== $user_arg[0] || in_array( $user_arg, [ '--rerun', '--rerun-only' ], true ) || 0 === strpos( $user_arg, '--name' ) || '-n' === $user_arg ) {
 			$selects_scenarios = true;
 		}
 	}
