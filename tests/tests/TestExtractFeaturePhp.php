@@ -702,4 +702,32 @@ class TestExtractFeaturePhp extends FeatureFilesTestCase {
 		$this->assertStringContainsString( 'Refusing to use', $result['output'] );
 		$this->assertSame( $contents, file_get_contents( $feature_file ) );
 	}
+
+	public function test_can_be_loaded_alongside_phpstan_feature_files(): void {
+		$utils_dir = dirname( dirname( __DIR__ ) ) . '/utils';
+		$code      = 'require_once $argv[1]; '
+			. 'require_once $argv[2]; '
+			. 'echo json_encode( [ '
+			. "defined( 'WP_CLI\\\\Tests\\\\FIXABLE_EXTRACTED_FILE_PATTERN' ), "
+			. "defined( 'WP_CLI\\\\Tests\\\\EXTRACTED_FILE_PATTERN' ), "
+			. 'WP_CLI\Tests\FIXABLE_EXTRACTED_FILE_PATTERN === WP_CLI\Tests\EXTRACTED_FILE_PATTERN, '
+			. "function_exists( 'WP_CLI\\\\Tests\\\\extract_fixable_feature_php' ), "
+			. "function_exists( 'WP_CLI\\\\Tests\\\\extract_feature_php' ), "
+			. '] );';
+
+		$command = escapeshellarg( PHP_BINARY )
+			. ' -d display_errors=1 -d error_reporting=-1'
+			. ' -r ' . escapeshellarg( $code )
+			. ' -- '
+			. escapeshellarg( $utils_dir . '/extract-feature-php.php' )
+			. ' ' . escapeshellarg( $utils_dir . '/phpstan-feature-files.php' )
+			. ' 2>&1';
+
+		$output    = array();
+		$exit_code = 0;
+		exec( $command, $output, $exit_code );
+
+		$this->assertSame( 0, $exit_code, implode( "\n", $output ) );
+		$this->assertSame( '[true,true,false,true,true]', implode( "\n", $output ) );
+	}
 }
