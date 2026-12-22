@@ -62,12 +62,12 @@ function wp_cli_tests_normalize_suites( array $profile ) {
  * @return array<mixed>
  */
 function wp_cli_tests_merge_params( array $base, array $overrides ) {
-	foreach ( $overrides as $key => $value ) {
-		$is_map = static function ( $candidate ) {
-			return is_array( $candidate ) && $candidate && array_keys( $candidate ) !== range( 0, count( $candidate ) - 1 );
-		};
+	$is_map = static function ( array $candidate ): bool {
+		return [] !== $candidate && array_keys( $candidate ) !== range( 0, count( $candidate ) - 1 );
+	};
 
-		if ( isset( $base[ $key ] ) && $is_map( $base[ $key ] ) && $is_map( $value ) ) {
+	foreach ( $overrides as $key => $value ) {
+		if ( isset( $base[ $key ] ) && is_array( $base[ $key ] ) && is_array( $value ) && $is_map( $base[ $key ] ) && $is_map( $value ) ) {
 			$base[ $key ] = wp_cli_tests_merge_params( $base[ $key ], $value );
 		} else {
 			$base[ $key ] = $value;

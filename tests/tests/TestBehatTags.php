@@ -46,6 +46,7 @@ class TestBehatTags extends TestCase {
 		);
 
 		foreach ( $iterator as $file ) {
+			/** @var \SplFileInfo $file */
 			if ( $file->isDir() ) {
 				rmdir( $file->getPathname() );
 			} else {
@@ -70,7 +71,6 @@ class TestBehatTags extends TestCase {
 
 		$features_dir = $this->temp_dir . DIRECTORY_SEPARATOR . 'features';
 
-		$command = '';
 		if ( Utils\is_windows() ) {
 			// `set` is internal to `cmd.exe`. Do not escape the values, as `set` doesn't understand quotes from escapeshellarg.
 			// Note: `set "VAR=VALUE"` is more robust than `set VAR=VALUE`.
@@ -173,8 +173,6 @@ class TestBehatTags extends TestCase {
 		putenv( 'GITHUB_TOKEN' );
 
 		$php_version = substr( PHP_VERSION, 0, 3 );
-		$contents    = '';
-		$expected    = '';
 
 		if ( '7.2' === $php_version ) {
 			$contents = '@require-php-7.1 @require-php-7.2 @require-php-7.3 @less-than-php-7.1 @less-than-php-7.2 @less-than-php-7.3';
@@ -307,7 +305,6 @@ class TestBehatTags extends TestCase {
 		ob_end_clean();
 		putenv( false === $env_features_folder ? 'BEHAT_FEATURES_FOLDER' : "BEHAT_FEATURES_FOLDER=$env_features_folder" );
 
-		// @phpstan-ignore-next-line
 		$db_version         = get_db_version();
 		$minimum_db_version = $db_version . '.1';
 
@@ -451,8 +448,6 @@ class TestBehatTags extends TestCase {
 		$db_type          = getenv( 'WP_CLI_TEST_DBTYPE' );
 
 		putenv( 'GITHUB_TOKEN' );
-
-		$behat_tags = dirname( dirname( __DIR__ ) ) . '/utils/behat-tags.php';
 
 		file_put_contents( $this->temp_dir . '/features/skip_db.feature', '@skip-mysql @skip-mariadb @skip-sqlite' );
 

@@ -248,7 +248,10 @@ class TestCoreZip extends TestCase {
 		$second_cache_dir = FeatureContext::get_core_cache_dir();
 
 		$this->assertNotSame( $first_cache_dir, $second_cache_dir );
-		$this->assertStringEndsWith( substr( (string) md5_file( $second ), 0, 12 ), $second_cache_dir );
+		$suffix = substr( (string) md5_file( $second ), 0, 12 );
+		$this->assertIsString( $suffix );
+		$this->assertNotSame( '', $suffix );
+		$this->assertStringEndsWith( $suffix, $second_cache_dir );
 	}
 
 	/**

@@ -8,6 +8,7 @@ namespace WP_CLI\Tests;
 
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
+use SplFileInfo;
 
 require_once __DIR__ . '/feature-php-blocks.php';
 
@@ -29,7 +30,7 @@ const FIXABLE_EXTRACTED_FILE_PATTERN = '/^(.*\.feature)_L(\d+)_E(\d+)_(HASPHP|NO
  * block brings along stays where it is. A fix is written back into the feature
  * file, so the checked copy has to line up with the block it came from.
  *
- * @param array{start: int, lines: array<int, string>, has_php_tag: bool} $block Block to render.
+ * @param array{start: int, end?: int, lines: array<int, string>, from_step?: bool, has_php_tag: bool} $block Block to render.
  * @return string Source of the standalone PHP file.
  */
 function render_fixable_block( array $block ) {
@@ -163,7 +164,7 @@ function get_block_indent( $feature_lines, $code_start, $code_end, $docstring_st
 
 	if ( isset( $feature_lines[ $docstring_start ] ) ) {
 		preg_match( '/^[ \t]*/', $feature_lines[ $docstring_start ], $m );
-		return $m[0];
+		return $m[0] ?? '';
 	}
 
 	return '      ';
@@ -228,6 +229,7 @@ function update_feature_php( $source_dir, $target_dir ) {
 	$files_by_feature = [];
 
 	foreach ( $iterator as $file ) {
+		/** @var SplFileInfo $file */
 		if ( $file->isFile() && 'php' === $file->getExtension() ) {
 			$temp_filepath = str_replace( '\\', '/', $file->getPathname() );
 			$temp_filename = $file->getFilename();

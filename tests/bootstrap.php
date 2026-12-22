@@ -23,7 +23,7 @@ define(
 define(
 	'WP_CLI_VERSION',
 	is_readable( WP_CLI_ROOT . '/VERSION' )
-		? trim( file_get_contents( WP_CLI_ROOT . '/VERSION' ) )
+		? trim( (string) file_get_contents( WP_CLI_ROOT . '/VERSION' ) )
 		: '2.x.x'
 );
 
@@ -45,7 +45,7 @@ function wpcli_tests_include_config( array $config_filenames = [] ): void {
 	}
 
 	if ( $config_filename ) {
-		$config  = file_get_contents( $config_filename );
+		$config  = (string) file_get_contents( $config_filename );
 		$matches = null;
 		$pattern = '/bootstrap="(?P<bootstrap>[^"]*)"/';
 		$result  = preg_match( $pattern, $config, $matches );

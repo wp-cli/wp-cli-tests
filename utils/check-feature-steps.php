@@ -73,4 +73,4 @@ function check_feature_steps( array $args ) {
 	return 1;
 }
 
-exit( check_feature_steps( array_slice( $argv, 1 ) ) );
+exit( check_feature_steps( array_slice( $argv ?? [], 1 ) ) );

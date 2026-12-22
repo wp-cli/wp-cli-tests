@@ -22,12 +22,13 @@ const WP_CLI_TESTS_OPTIONAL_TOOLS = [ 'convert', 'ex', 'gs', 'identify', 'jq', '
  * Get the tools that a command line runs.
  *
  * @param string $command_line
- * @return array<string>
+ * @return list<string>
  */
 function wp_cli_tests_tools_in_command( $command_line ) {
 	$tools = [];
+	$parts = preg_split( '/\|\||&&|;|\||\$\(/', $command_line );
 
-	foreach ( preg_split( '/\|\||&&|;|\||\$\(/', $command_line ) as $part ) {
+	foreach ( false !== $parts ? $parts : [] as $part ) {
 		// Commands can be set as editors through environment variables.
 		if ( preg_match_all( '/\b(?:EDITOR|VISUAL)=["\']?([A-Za-z0-9_.+-]+)/', $part, $matches ) ) {
 			$tools = array_merge( $tools, $matches[1] );
@@ -55,7 +56,8 @@ function wp_cli_tests_check_feature( $file ) {
 	$background   = [];
 	$current      = null;
 	$doc_string   = null;
-	$scenarios    = [];
+	/** @var list<array{line: int, tags: list<string>, tools: list<string>}> $scenarios */
+	$scenarios = [];
 
 	foreach ( (array) file( $file, FILE_IGNORE_NEW_LINES ) as $index => $line ) {
 		$line = trim( (string) $line );
@@ -109,7 +111,7 @@ function wp_cli_tests_check_feature( $file ) {
 	return $problems;
 }
 
-$paths = array_slice( $argv, 1 );
+$paths = array_slice( $argv ?? [], 1 );
 if ( ! $paths ) {
 	$paths = [ 'features' ];
 }

@@ -287,9 +287,13 @@ class TestPhpStanFeatureFiles extends FeatureFilesTestCase {
 
 		$skipped = $this->get_manifest()['skipped'];
 
+		$this->assertIsArray( $skipped );
 		$this->assertCount( 1, $skipped );
+		$this->assertIsArray( $skipped[0] );
 		$this->assertSame( 4, $skipped[0]['line'] );
+		$this->assertIsString( $skipped[0]['file'] );
 		$this->assertStringContainsString( 'features/example.feature', str_replace( '\\', '/', $skipped[0]['file'] ) );
+		$this->assertIsString( $skipped[0]['reason'] );
 		$this->assertStringContainsString( 'syntax error', $skipped[0]['reason'] );
 	}
 

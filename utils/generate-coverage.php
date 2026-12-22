@@ -58,6 +58,7 @@ if ( ! function_exists( 'wp_cli_tests_coverage_discover_project_files' ) ) {
 						new RecursiveDirectoryIterator( $item->getPathname(), RecursiveDirectoryIterator::SKIP_DOTS )
 					) as $file
 				) {
+					/** @var SplFileInfo $file */
 					if ( $file->isFile() && 'php' === $file->getExtension() ) {
 						$resolved = realpath( $file->getPathname() );
 						if ( false !== $resolved ) {
@@ -250,15 +251,17 @@ if ( $pcov_active && '0' !== $raw_mode ) {
 		$driver_supports_pcov = class_exists( Selector::class )
 			|| ( class_exists( $driver_class ) && method_exists( $driver_class, 'forLineCoverage' ) );
 
-		$use_raw = $driver_supports_pcov && (
-			(
-				class_exists( 'SebastianBergmann\CodeCoverage\Data\RawCodeCoverageData' )
-				&& method_exists( 'SebastianBergmann\CodeCoverage\Data\RawCodeCoverageData', 'fromXdebugWithoutPathCoverage' )
-			) || (
-				class_exists( 'SebastianBergmann\CodeCoverage\RawCodeCoverageData' )
-				&& method_exists( 'SebastianBergmann\CodeCoverage\RawCodeCoverageData', 'fromXdebugWithoutPathCoverage' )
-			)
-		);
+		if ( $driver_supports_pcov ) {
+			foreach ( [
+				'SebastianBergmann\CodeCoverage\Data\RawCodeCoverageData',
+				'SebastianBergmann\CodeCoverage\RawCodeCoverageData',
+			] as $raw_data_class ) {
+				if ( class_exists( $raw_data_class ) && is_callable( [ $raw_data_class, 'fromXdebugWithoutPathCoverage' ] ) ) {
+					$use_raw = true;
+					break;
+				}
+			}
+		}
 	}
 }
 
@@ -290,7 +293,9 @@ if ( $use_raw ) {
 				return;
 			}
 
-			wp_cli_tests_coverage_append_raw_record( $raw_file, is_array( $collected ) ? $collected : [] );
+			/** @var array<string, array<int, int>> $collected_map */
+			$collected_map = is_array( $collected ) ? $collected : [];
+			wp_cli_tests_coverage_append_raw_record( $raw_file, $collected_map );
 		}
 	);
 
@@ -308,10 +313,10 @@ $files = wp_cli_tests_coverage_discover_project_files( $project_dir );
 
 $filter = new Filter();
 
-if ( method_exists( $filter, 'includeFiles' ) ) {
+if ( is_callable( [ $filter, 'includeFiles' ] ) ) {
 	$filter->includeFiles( $files );
-} else {
-	$filter->addFilesToWhitelist( $files );
+} elseif ( is_callable( [ $filter, 'addFilesToWhitelist' ] ) ) {
+	call_user_func( [ $filter, 'addFilesToWhitelist' ], $files );
 }
 
 $driver_class = 'SebastianBergmann\CodeCoverage\Driver\Driver';
@@ -328,7 +333,7 @@ $coverage = new CodeCoverage( $driver, $filter );
 $coverage->start( $name );
 
 register_shutdown_function(
-	static function () use ( $coverage, $feature, $scenario, $step_line, $name, $project_dir ) {
+	static function () use ( $coverage, $feature, $scenario, $step_line, $project_dir ) {
 		$coverage->stop();
 
 		$feature_suffix  = preg_replace( '/[^a-z0-9]+/', '-', strtolower( $feature ) );

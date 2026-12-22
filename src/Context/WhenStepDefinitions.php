@@ -4,6 +4,7 @@ namespace WP_CLI\Tests\Context;
 
 use Behat\Step\When;
 use WP_CLI\Process;
+use WP_CLI\ProcessRun;
 use Exception;
 
 trait WhenStepDefinitions {
@@ -11,7 +12,7 @@ trait WhenStepDefinitions {
 	/**
 	 * @param Process $proc Process instance.
 	 * @param string  $mode Mode, either 'run' or 'try'.
-	 * @return mixed
+	 * @return ProcessRun
 	 */
 	public function wpcli_tests_invoke_proc( $proc, $mode ) {
 		$map    = array(
@@ -49,7 +50,7 @@ trait WhenStepDefinitions {
 	 * @return array{string, int}
 	 */
 	public function wpcli_tests_capture_email_sends( $stdout ): array {
-		$stdout = preg_replace( '#WP-CLI test suite: Sent email to.+\n?#', '', $stdout, -1, $email_sends );
+		$stdout = (string) preg_replace( '#WP-CLI test suite: Sent email to.+\n?#', '', $stdout, -1, $email_sends );
 
 		return array( $stdout, $email_sends );
 	}

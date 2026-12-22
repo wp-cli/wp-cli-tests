@@ -27,7 +27,7 @@ class TestDynamicReturnTypeExtension extends \PHPStan\Testing\TypeInferenceTestC
 
 	/**
 	 * @dataProvider dataFileAsserts
-	 * @param array<string> ...$args
+	 * @param mixed ...$args
 	 */
 	#[DataProvider( 'dataFileAsserts' )] // phpcs:ignore PHPCompatibility.Attributes.NewAttributes.PHPUnitAttributeFound
 	public function testFileAsserts( string $assertType, string $file, ...$args ): void {

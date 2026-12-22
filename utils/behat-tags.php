@@ -53,6 +53,15 @@ function find_feature_files( $features_folder = 'features' ) {
 	return $files;
 }
 
+/**
+ * Collect version-based tags that should be skipped for the current version.
+ *
+ * @param string                                                              $prefix          Tag prefix without the leading `@` or trailing `-`.
+ * @param string                                                              $current         Current version string.
+ * @param '<'|'lt'|'<='|'le'|'>'|'gt'|'>='|'ge'|'=='|'='|'eq'|'!='|'<>'|'ne' $operator        Comparison operator passed to version_compare().
+ * @param string                                                              $features_folder The folder where the feature files are located.
+ * @return list<string>
+ */
 function version_tags(
 	$prefix,
 	$current,
@@ -87,6 +96,11 @@ function version_tags(
 	return $skip_tags;
 }
 
+/**
+ * Detect the database type and version from Docker settings or the DB client.
+ *
+ * @return array{type: 'mysql'|'mariadb', version: string}
+ */
 function get_db_type_and_version() {
 	// Docker workers run their own database server of the given image, so it decides.
 	$docker_db = getenv( 'WP_CLI_TEST_DOCKER_DB' );
@@ -157,7 +171,7 @@ function get_db_type_and_version() {
 	// If the connection failed, fall back to client binary version.
 	if ( 0 !== $return_code || empty( $version_string ) ) {
 		$client_version_cmd = sprintf( '%s --version 2>/dev/null', escapeshellcmd( $client_binary ) );
-		$version_string     = exec( $client_version_cmd );
+		$version_string     = (string) exec( $client_version_cmd );
 	}
 
 	// Detect database type from server version string.
@@ -175,6 +189,11 @@ function get_db_type_and_version() {
 	);
 }
 
+/**
+ * Get the detected database version string.
+ *
+ * @return string
+ */
 function get_db_version() {
 	$db_info = get_db_type_and_version();
 	return $db_info['version'];
@@ -328,7 +347,12 @@ switch ( $db_type ) {
 		break;
 }
 
-# Require PHP extension, eg 'imagick'.
+/**
+ * Require PHP extension, eg 'imagick'.
+ *
+ * @param string $features_folder The folder where the feature files are located.
+ * @return list<string>
+ */
 function extension_tags( $features_folder = 'features' ) {
 	$extension_tags = array();
 	$feature_files  = find_feature_files( $features_folder );
@@ -359,7 +383,7 @@ function extension_tags( $features_folder = 'features' ) {
  * An array of tags for excluding tests based on the operating system.
  *
  * @param string $features_folder The folder where the feature files are located.
- * @return array
+ * @return list<string>
  */
 function os_tags( $features_folder = 'features' ) {
 	$os_tags       = array();
@@ -438,7 +462,7 @@ function command_available( $command ) {
  * Tags for requirements on the environment beyond PHP extensions: commands, network access and opcache settings.
  *
  * @param string $features_folder The folder where the feature files are located.
- * @return array
+ * @return list<string>
  */
 function environment_tags( $features_folder = 'features' ) {
 	$skip_tags = array();
@@ -484,6 +508,7 @@ function environment_tags( $features_folder = 'features' ) {
  * Warn about requirement tags that the test framework does not know, and which therefore never filter anything.
  *
  * @param string $features_folder The folder where the feature files are located.
+ * @return void
  */
 function warn_about_unknown_requirement_tags( $features_folder = 'features' ) {
 	$known = '/^@(require-(wp|php|mysql|mariadb)-[0-9.]+|less-than-(wp|php|mysql|mariadb)-[0-9.]+|require-(mysql|mariadb|sqlite|mysql-or-mariadb|object-cache|wp-stable|mysql-socket|composer|download|opcache-save-comments|windows|macos|linux)|require-(extension|bin)-[A-Za-z0-9_.+-]+)$/';
@@ -557,8 +582,8 @@ function scenarios_with_tags( $features_folder = 'features' ) {
 /**
  * Describe why scenarios carrying a skip tag are not run.
  *
- * @param string $tag     The tag, without the leading tilde.
- * @param array  $context What the environment provides: wp, php, db and os.
+ * @param string                                                $tag     The tag, without the leading tilde.
+ * @param array{wp: string, php: string, db: string, os: string} $context What the environment provides: wp, php, db and os.
  * @return array{0: bool, 1: string} Whether the environment lacks something, and the reason.
  */
 function describe_skip_tag( $tag, $context ) {
@@ -623,9 +648,9 @@ function describe_skip_tag( $tag, $context ) {
  * Scenarios that the environment cannot run are listed separately from the ones that are
  * not part of the configuration being tested, such as another database or WordPress version.
  *
- * @param array<string> $skip_tags
- * @param string        $features_folder
- * @param array         $context
+ * @param array<string>                                         $skip_tags
+ * @param string                                                $features_folder
+ * @param array{wp: string, php: string, db: string, os: string} $context
  * @return int Number of scenarios left out because the environment lacks something.
  */
 function report_filtered_scenarios( $skip_tags, $features_folder, $context ) {
@@ -644,36 +669,37 @@ function report_filtered_scenarios( $skip_tags, $features_folder, $context ) {
 	}
 
 	$sections = array(
-		true  => array(),
-		false => array(),
+		'missing'  => array(),
+		'excluded' => array(),
 	);
 	$missing  = 0;
 	$total    = 0;
 
 	foreach ( $groups as $tag => $paths ) {
-		list( $lacks, $reason ) = describe_skip_tag( $tag, $context );
-		$sections[ $lacks ][]   = array( $tag, $reason, $paths );
-		$total                 += count( $paths );
+		list( $lacks, $reason )     = describe_skip_tag( $tag, $context );
+		$section_key                = $lacks ? 'missing' : 'excluded';
+		$sections[ $section_key ][] = array( $tag, $reason, $paths );
+		$total                     += count( $paths );
 		if ( $lacks ) {
 			$missing += count( $paths );
 		}
 	}
 
 	$titles = array(
-		true  => 'Not available in this environment',
-		false => 'Not part of this configuration',
+		'missing'  => 'Not available in this environment',
+		'excluded' => 'Not part of this configuration',
 	);
 
 	$text     = sprintf( "Not running %d of %d scenarios:\n", $total, count( $scenarios ) );
 	$markdown = sprintf( "### Behat: %d of %d scenarios not run\n", $total, count( $scenarios ) );
 
-	foreach ( array( true, false ) as $lacks ) {
-		if ( ! $sections[ $lacks ] ) {
+	foreach ( array( 'missing', 'excluded' ) as $group_key ) {
+		if ( ! $sections[ $group_key ] ) {
 			continue;
 		}
-		$text     .= "  {$titles[ $lacks ]}:\n";
-		$markdown .= "\n**{$titles[ $lacks ]}**\n\n";
-		foreach ( $sections[ $lacks ] as $section ) {
+		$text     .= "  {$titles[ $group_key ]}:\n";
+		$markdown .= "\n**{$titles[ $group_key ]}**\n\n";
+		foreach ( $sections[ $group_key ] as $section ) {
 			list( $tag, $reason, $paths ) = $section;
 
 			$text     .= sprintf( "    %s, as %s: %s\n", $tag, $reason, implode( ', ', $paths ) );

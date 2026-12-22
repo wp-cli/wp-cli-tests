@@ -252,7 +252,7 @@ class FeatureContext implements Context, LegacyAnnotations {
 	/**
 	 * Array of run time info for proc methods, keyed by method name and arg, each a 2-element array containing run time and run count.
 	 *
-	 * @var array<string, array{int, int}>
+	 * @var array<string, array{float, int}>
 	 */
 	private static $proc_method_run_times = [];
 
@@ -328,7 +328,7 @@ class FeatureContext implements Context, LegacyAnnotations {
 	 * Reset after each suite's coverage merge so multi-suite Behat runs allocate
 	 * fresh per-suite coverage directories and filter files.
 	 *
-	 * @var array<string, string|int>|null
+	 * @var array<string, string>|null
 	 */
 	private static $process_env_variables = null;
 
@@ -473,6 +473,7 @@ class FeatureContext implements Context, LegacyAnnotations {
 						new RecursiveDirectoryIterator( $item->getPathname(), RecursiveDirectoryIterator::SKIP_DOTS )
 					) as $file
 				) {
+					/** @var \SplFileInfo $file */
 					if ( $file->isFile() && 'php' === $file->getExtension() ) {
 						$resolved = realpath( $file->getPathname() );
 						if ( false !== $resolved ) {
@@ -575,6 +576,9 @@ class FeatureContext implements Context, LegacyAnnotations {
 						}
 
 						foreach ( $lines as $line_number => $status ) {
+							if ( ! \is_scalar( $status ) ) {
+								continue;
+							}
 							$line_number = (int) $line_number;
 							$status      = (int) $status;
 
@@ -840,7 +844,7 @@ class FeatureContext implements Context, LegacyAnnotations {
 			return $framework_folder;
 		}
 
-		$vendor_folder = self::get_vendor_dir();
+		$vendor_folder = (string) self::get_vendor_dir();
 
 		// Now we need to detect the location of wp-cli/wp-cli package.
 		$framework_locations = [
@@ -906,7 +910,7 @@ class FeatureContext implements Context, LegacyAnnotations {
 	 * Get the environment variables required for launched `wp` processes.
 	 *
 	 * @param bool|null $has_pcov Optional override for whether PCOV is active, used by tests.
-	 * @return array<string, string|int>
+	 * @return array<string, string>
 	 */
 	private static function get_process_env_variables( ?bool $has_pcov = null ): array {
 		if ( null !== self::$process_env_variables ) {
@@ -933,13 +937,13 @@ class FeatureContext implements Context, LegacyAnnotations {
 		$php_binary_path = dirname( PHP_BINARY );
 		$env             = [
 			'PATH'          => $php_binary_path . $path_separator . $bin_path . $path_separator . getenv( 'PATH' ),
-			'BEHAT_RUN'     => 1,
+			'BEHAT_RUN'     => '1',
 			'HOME'          => sys_get_temp_dir() . '/wp-cli-home',
 			'COMPOSER_HOME' => sys_get_temp_dir() . '/wp-cli-composer-home',
 			'TEST_RUN_DIR'  => self::$behat_run_dir,
 		];
 
-		$env = array_merge( $_ENV, $env );
+		$env = array_merge( array_map( 'strval', array_filter( $_ENV, 'is_scalar' ) ), $env );
 
 		// Keep the launched processes in the same temporary directory as the tests, which differs per
 		// parallel worker. WordPress saves downloads under fixed names there, which would clash otherwise.
@@ -1496,9 +1500,9 @@ class FeatureContext implements Context, LegacyAnnotations {
 		}
 
 		$variables = [
-			'FRAMEWORK_ROOT' => realpath( $framework_root ),
-			'SRC_DIR'        => realpath( dirname( __DIR__, 2 ) ),
-			'PROJECT_DIR'    => realpath( dirname( __DIR__, 5 ) ),
+			'FRAMEWORK_ROOT' => (string) realpath( $framework_root ),
+			'SRC_DIR'        => (string) realpath( dirname( __DIR__, 2 ) ),
+			'PROJECT_DIR'    => (string) realpath( dirname( __DIR__, 5 ) ),
 		];
 
 		return $variables;
@@ -1551,7 +1555,7 @@ class FeatureContext implements Context, LegacyAnnotations {
 	 * @param string $wp_content_dir Path to the wp-content directory.
 	 */
 	private static function install_sqlite_object_cache( $wp_content_dir ): void {
-		self::copy_dir( self::$sqlite_object_cache_dir, $wp_content_dir . '/mu-plugins' );
+		self::copy_dir( (string) self::$sqlite_object_cache_dir, $wp_content_dir . '/mu-plugins' );
 
 		$drop_in = (string) file_get_contents( $wp_content_dir . '/mu-plugins/sqlite-object-cache/assets/drop-in/object-cache.php' );
 
@@ -1926,9 +1930,9 @@ PHP;
 		// Test performance statistics - useful for detecting slow tests.
 		self::$log_run_times = getenv( 'WP_CLI_TEST_LOG_RUN_TIMES' );
 		if ( false !== self::$log_run_times ) {
-			self::log_run_times_before_suite( $scope );
+			self::log_run_times_before_suite();
 		}
-		self::$behat_run_dir = getcwd();
+		self::$behat_run_dir = (string) getcwd();
 
 		// TODO: Improve Windows support upstream in Utils\get_mysql_binary_path().
 		if ( Utils\is_windows() ) {
@@ -1962,7 +1966,7 @@ PHP;
 		}
 
 		if ( self::$log_run_times ) {
-			self::log_run_times_after_suite( $scope );
+			self::log_run_times_after_suite();
 		}
 
 		self::merge_coverage_reports();
@@ -2094,55 +2098,65 @@ PHP;
 	 * Every scenario gets its own context object.
 	 */
 	public function __construct() {
-		if ( getenv( 'WP_CLI_TEST_DBROOTUSER' ) ) {
-			$this->variables['DB_ROOT_USER'] = getenv( 'WP_CLI_TEST_DBROOTUSER' );
+		$db_root_user = getenv( 'WP_CLI_TEST_DBROOTUSER' );
+		if ( $db_root_user ) {
+			$this->variables['DB_ROOT_USER'] = $db_root_user;
 		}
 
-		if ( false !== getenv( 'WP_CLI_TEST_DBROOTPASS' ) ) {
-			$this->variables['DB_ROOT_PASSWORD'] = getenv( 'WP_CLI_TEST_DBROOTPASS' );
+		$db_root_pass = getenv( 'WP_CLI_TEST_DBROOTPASS' );
+		if ( false !== $db_root_pass ) {
+			$this->variables['DB_ROOT_PASSWORD'] = $db_root_pass;
 		}
 
-		if ( getenv( 'WP_CLI_TEST_DBNAME' ) ) {
-			$this->variables['DB_NAME'] = getenv( 'WP_CLI_TEST_DBNAME' );
+		$db_name = getenv( 'WP_CLI_TEST_DBNAME' );
+		if ( $db_name ) {
+			$this->variables['DB_NAME'] = $db_name;
 		} else {
 			$this->variables['DB_NAME'] = 'wp_cli_test';
 		}
 
-		if ( getenv( 'WP_CLI_TEST_DBUSER' ) ) {
-			$this->variables['DB_USER'] = getenv( 'WP_CLI_TEST_DBUSER' );
+		$db_user = getenv( 'WP_CLI_TEST_DBUSER' );
+		if ( $db_user ) {
+			$this->variables['DB_USER'] = $db_user;
 		} else {
 			$this->variables['DB_USER'] = 'wp_cli_test';
 		}
 
-		if ( false !== getenv( 'WP_CLI_TEST_DBPASS' ) ) {
-			$this->variables['DB_PASSWORD'] = getenv( 'WP_CLI_TEST_DBPASS' );
+		$db_pass = getenv( 'WP_CLI_TEST_DBPASS' );
+		if ( false !== $db_pass ) {
+			$this->variables['DB_PASSWORD'] = $db_pass;
 		} else {
 			$this->variables['DB_PASSWORD'] = 'password1';
 		}
 
-		if ( getenv( 'WP_CLI_TEST_DBHOST' ) ) {
-			$this->variables['DB_HOST'] = getenv( 'WP_CLI_TEST_DBHOST' );
+		$db_host = getenv( 'WP_CLI_TEST_DBHOST' );
+		if ( $db_host ) {
+			$this->variables['DB_HOST'] = $db_host;
 		} else {
 			$this->variables['DB_HOST'] = 'localhost';
 		}
 
-		if ( getenv( 'WP_CLI_TEST_DBTYPE' ) ) {
-			$this->variables['DB_TYPE'] = getenv( 'WP_CLI_TEST_DBTYPE' );
+		$db_type = getenv( 'WP_CLI_TEST_DBTYPE' );
+		if ( $db_type ) {
+			$this->variables['DB_TYPE'] = $db_type;
 		} else {
 			// Auto-detect database type if not explicitly set
 			$this->variables['DB_TYPE'] = Utils\get_db_type();
 		}
 
-		if ( getenv( 'MYSQL_TCP_PORT' ) ) {
-			$this->variables['MYSQL_PORT'] = getenv( 'MYSQL_TCP_PORT' );
+		$mysql_port = getenv( 'MYSQL_TCP_PORT' );
+		if ( $mysql_port ) {
+			$this->variables['MYSQL_PORT'] = $mysql_port;
 		}
 
-		if ( getenv( 'MYSQL_HOST' ) ) {
-			$this->variables['MYSQL_HOST'] = getenv( 'MYSQL_HOST' );
+		$mysql_host = getenv( 'MYSQL_HOST' );
+		if ( $mysql_host ) {
+			$this->variables['MYSQL_HOST'] = $mysql_host;
 		}
 
-		if ( getenv( 'WP_CLI_TEST_DBSOCKET' ) ) {
-			$this->variables['DB_SOCKET'] = getenv( 'WP_CLI_TEST_DBSOCKET' );
+		$db_socket = getenv( 'WP_CLI_TEST_DBSOCKET' );
+		if ( $db_socket ) {
+			$this->variables['DB_SOCKET'] = $db_socket;
 		}
 
 		self::$db_settings['dbname'] = $this->variables['DB_NAME'];
@@ -2206,13 +2220,21 @@ PHP;
 		}
 
 		$composer = json_decode( $composer_contents );
-		if ( empty( $composer->autoload->files ) ) {
+		if (
+			! $composer instanceof \stdClass
+			|| ! isset( $composer->autoload )
+			|| ! $composer->autoload instanceof \stdClass
+			|| empty( $composer->autoload->files )
+			|| ! is_array( $composer->autoload->files )
+		) {
 			return;
 		}
 
 		$contents = "require:\n";
 		foreach ( $composer->autoload->files as $file ) {
-			$contents .= "  - {$project_folder}/{$file}\n";
+			if ( is_string( $file ) ) {
+				$contents .= "  - {$project_folder}/{$file}\n";
+			}
 		}
 
 		$temp_folder = sys_get_temp_dir() . '/wp-cli-package-test';
@@ -2240,7 +2262,7 @@ PHP;
 	 * @return string
 	 */
 	public function replace_variables( $str ) {
-		$str = preg_replace_callback( '/\{([A-Z_][A-Z_0-9]*)\}/', [ $this, 'replace_var' ], $str );
+		$str = (string) preg_replace_callback( '/\{([A-Z_][A-Z_0-9]*)\}/', [ $this, 'replace_var' ], $str );
 		if ( false !== strpos( $str, '{INVOKE_WP_CLI_WITH_PHP_ARGS-' ) ) {
 			$str = $this->replace_invoke_wp_cli_with_php_args( $str );
 		}
@@ -2287,7 +2309,7 @@ PHP;
 			}
 		}
 
-		$str = preg_replace_callback(
+		$str = (string) preg_replace_callback(
 			'/{INVOKE_WP_CLI_WITH_PHP_ARGS-(.*)}/',
 			static function ( $matches ) use ( $phar_path, $shell_path ) {
 				return $phar_path ? "php {$matches[1]} {$phar_path}" : ( 'WP_CLI_PHP_ARGS=' . escapeshellarg( $matches[1] ) . ' ' . $shell_path );
@@ -2332,14 +2354,16 @@ PHP;
 			$wp_org_api = new WpOrgApi();
 			$result     = $wp_org_api->get_core_version_check();
 
-			if ( is_array( $result ) && ! empty( $result['offers'] ) ) {
+			if ( is_array( $result ) && ! empty( $result['offers'] ) && is_array( $result['offers'] ) ) {
+				/** @var list<array{version: string}> $offers */
+				$offers = $result['offers'];
 				// Latest version alias.
-				$wp_versions['{WP_VERSION-latest}'] = count( $result['offers'] ) ? $result['offers'][0]['version'] : '';
-				foreach ( $result['offers'] as $offer ) {
-					$sub_ver     = preg_replace( '/(^[0-9]+\.[0-9]+)\.[0-9]+$/', '$1', $offer['version'] );
+				$wp_versions['{WP_VERSION-latest}'] = count( $offers ) ? $offers[0]['version'] : '';
+				foreach ( $offers as $offer ) {
+					$sub_ver     = (string) preg_replace( '/(^[0-9]+\.[0-9]+)\.[0-9]+$/', '$1', $offer['version'] );
 					$sub_ver_key = "{WP_VERSION-{$sub_ver}-latest}";
 
-					$main_ver     = preg_replace( '/(^[0-9]+)\.[0-9]+$/', '$1', $sub_ver );
+					$main_ver     = (string) preg_replace( '/(^[0-9]+)\.[0-9]+$/', '$1', $sub_ver );
 					$main_ver_key = "{WP_VERSION-{$main_ver}-latest}";
 
 					if ( ! isset( $wp_versions[ $main_ver_key ] ) ) {
@@ -2375,7 +2399,7 @@ PHP;
 
 		$line = $scenario_feature->getLine();
 
-		if ( method_exists( $scenario_feature, 'getFile' ) ) {
+		if ( is_object( $scenario_feature ) && method_exists( $scenario_feature, 'getFile' ) ) {
 			return $scenario_feature->getFile();
 		}
 
@@ -2406,16 +2430,17 @@ PHP;
 	public function build_phar( $version = 'same' ): void {
 		$this->variables['PHAR_PATH'] = $this->variables['RUN_DIR'] . DIRECTORY_SEPARATOR . uniqid( 'wp-cli-build-', true ) . '.phar';
 
-		$is_bundle = false;
+		$is_bundle  = false;
+		$vendor_dir = (string) self::get_vendor_dir();
 
 		// Test running against a package installed as a WP-CLI dependency
 		// WP-CLI bundle installed as a project dependency
-		$make_phar_path = self::get_vendor_dir() . '/wp-cli/wp-cli-bundle/utils/make-phar.php';
+		$make_phar_path = $vendor_dir . '/wp-cli/wp-cli-bundle/utils/make-phar.php';
 		if ( ! file_exists( $make_phar_path ) ) {
 			// Running against WP-CLI bundle proper
 			$is_bundle = true;
 
-			$make_phar_path = self::get_vendor_dir() . '/../utils/make-phar.php';
+			$make_phar_path = $vendor_dir . '/../utils/make-phar.php';
 		}
 
 		// Temporarily modify the Composer autoloader used within the Phar
@@ -2423,8 +2448,8 @@ PHP;
 		// for example when generating code coverage.
 		// This modifies composer.json.
 		if ( $is_bundle && self::running_with_code_coverage() ) {
-			$this->composer_command( 'config autoloader-suffix "WpCliTestsPhar" --working-dir=' . dirname( self::get_vendor_dir() ) );
-			$this->composer_command( 'dump-autoload --working-dir=' . dirname( self::get_vendor_dir() ) );
+			$this->composer_command( 'config autoloader-suffix "WpCliTestsPhar" --working-dir=' . dirname( $vendor_dir ) );
+			$this->composer_command( 'dump-autoload --working-dir=' . dirname( $vendor_dir ) );
 		}
 
 		$command = Utils\esc_cmd(
@@ -2442,8 +2467,8 @@ PHP;
 
 		// Revert the suffix change again
 		if ( $is_bundle && self::running_with_code_coverage() ) {
-			$this->composer_command( 'config autoloader-suffix "WpCliBundle" --working-dir=' . dirname( self::get_vendor_dir() ) );
-			$this->composer_command( 'dump-autoload --working-dir=' . dirname( self::get_vendor_dir() ) );
+			$this->composer_command( 'config autoloader-suffix "WpCliBundle" --working-dir=' . dirname( $vendor_dir ) );
+			$this->composer_command( 'dump-autoload --working-dir=' . dirname( $vendor_dir ) );
 		}
 	}
 
@@ -2489,9 +2514,9 @@ PHP;
 	/**
 	 * Run a MySQL command with `$db_settings`.
 	 *
-	 * @param string                $sql_cmd      Command to run.
-	 * @param array<string, string|bool> $assoc_args   Optional. Associative array of options. Default empty.
-	 * @param bool                  $add_database Optional. Whether to add dbname to the $sql_cmd. Default false.
+	 * @param string                                                                                   $sql_cmd      Command to run.
+	 * @param array{execute?: string, database?: string, 'result-file'?: string, send_to_shell?: bool} $assoc_args   Optional. Associative array of options. Default empty.
+	 * @param bool                                                                                     $add_database Optional. Whether to add dbname to the $sql_cmd. Default false.
 	 * @return array{stdout: string, stderr: string, exit_code: int}
 	 */
 	private static function run_sql( $sql_cmd, $assoc_args = [], $add_database = false ) {
@@ -2505,7 +2530,7 @@ PHP;
 		}
 		$send_to_shell = true;
 		if ( isset( $assoc_args['send_to_shell'] ) ) {
-			$send_to_shell = (bool) $assoc_args['send_to_shell'];
+			$send_to_shell = $assoc_args['send_to_shell'];
 			unset( $assoc_args['send_to_shell'] );
 		}
 
@@ -2515,7 +2540,11 @@ PHP;
 			self::log_proc_method_run_time( 'run_sql ' . $sql_cmd, $start_time );
 		}
 
-		return array_combine( [ 'stdout', 'stderr', 'exit_code' ], $result );
+		return [
+			'stdout'    => $result[0],
+			'stderr'    => $result[1],
+			'exit_code' => $result[2],
+		];
 	}
 
 	public function create_db(): void {
@@ -2597,11 +2626,11 @@ PHP;
 		}
 
 		if ( self::$feature ) {
-			$env['BEHAT_FEATURE_TITLE'] = self::$feature->getTitle();
+			$env['BEHAT_FEATURE_TITLE'] = (string) self::$feature->getTitle();
 		}
 
 		if ( $this->scenario ) {
-			$env['BEHAT_SCENARIO_TITLE'] = $this->scenario->getTitle();
+			$env['BEHAT_SCENARIO_TITLE'] = (string) $this->scenario->getTitle();
 		}
 
 		$env['BEHAT_STEP_LINE'] = (string) $this->step_line;
@@ -2695,7 +2724,9 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		}
 
 		foreach ( $saved as $placeholder => $value ) {
-			$this->variables[ trim( $placeholder, '{}' ) ] = $value;
+			if ( is_scalar( $value ) ) {
+				$this->variables[ trim( $placeholder, '{}' ) ] = (string) $value;
+			}
 		}
 	}
 
@@ -2731,6 +2762,13 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		}
 
 		$proc = proc_open( $cmd, $descriptors, $pipes, $this->variables['RUN_DIR'], self::get_process_env_variables() );
+
+		if ( ! is_resource( $proc ) ) {
+			if ( Utils\is_windows() ) {
+				$this->cleanup_temp_files( $stdout_file, $stderr_file );
+			}
+			throw new RuntimeException( sprintf( "Failed to start background process '%s'.", $cmd ) );
+		}
 
 		if ( Utils\is_windows() ) {
 			fclose( $pipes[0] );
@@ -3343,7 +3381,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		copy( dirname( __DIR__, 2 ) . '/utils/polyfills.php', $dest_dir . '/wp-content/mu-plugins/polyfills.php' );
 
 		if ( 'sqlite' === self::$db_type ) {
-			self::copy_dir( self::$sqlite_cache_dir, $dest_dir . '/wp-content/mu-plugins' );
+			self::copy_dir( (string) self::$sqlite_cache_dir, $dest_dir . '/wp-content/mu-plugins' );
 			self::configure_sqlite( $dest_dir );
 		}
 
@@ -3396,7 +3434,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 
 			foreach ( $uncached_slugs as $slug ) {
 				if ( is_dir( "$target_dir/$slug" ) ) {
-					self::store_in_extension_cache( "$target_dir/$slug", self::get_extension_cache_path( $type, $slug, (string) $flags ) );
+					self::store_in_extension_cache( "$target_dir/$slug", self::get_extension_cache_path( $type, $slug, $flags ) );
 				}
 
 				$parent = 'theme' === $type && is_dir( "$target_dir/$slug" ) ? self::get_parent_theme( "$target_dir/$slug" ) : '';
@@ -3683,7 +3721,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 
 		if ( 'sqlite' === self::$db_type ) {
 			mkdir( $this->variables['RUN_DIR'] . '/WordPress/wp-content/mu-plugins/sqlite-database-integration' );
-			self::copy_dir( self::$sqlite_cache_dir, $this->variables['RUN_DIR'] . '/WordPress/wp-content/mu-plugins' );
+			self::copy_dir( (string) self::$sqlite_cache_dir, $this->variables['RUN_DIR'] . '/WordPress/wp-content/mu-plugins' );
 			self::configure_sqlite( $this->variables['RUN_DIR'] . '/WordPress' );
 		}
 
@@ -3727,24 +3765,26 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 	}
 
 	public function composer_add_wp_cli_local_repository(): void {
-		if ( ! self::$composer_local_repository ) {
-			self::$composer_local_repository = sys_get_temp_dir() . '/' . uniqid( 'wp-cli-composer-local-', true );
-			mkdir( self::$composer_local_repository );
+		$local_repo = self::$composer_local_repository;
+		if ( ! $local_repo ) {
+			$local_repo                      = sys_get_temp_dir() . '/' . uniqid( 'wp-cli-composer-local-', true );
+			self::$composer_local_repository = $local_repo;
+			mkdir( $local_repo );
 
 			$env = self::get_process_env_variables();
-			$src = $env['TRAVIS_BUILD_DIR'] ?? realpath( self::get_vendor_dir() . '/../' );
+			$src = $env['TRAVIS_BUILD_DIR'] ?? (string) realpath( self::get_vendor_dir() . '/../' );
 
-			self::copy_dir( $src, self::$composer_local_repository . '/' );
-			self::remove_dir( self::$composer_local_repository . '/.git' );
-			self::remove_dir( self::$composer_local_repository . '/vendor' );
+			self::copy_dir( $src, $local_repo . '/' );
+			self::remove_dir( $local_repo . '/.git' );
+			self::remove_dir( $local_repo . '/vendor' );
 		}
 		if ( Utils\is_windows() ) {
-			$json_config = '{\"type\": \"path\", \"url\": \"' . str_replace( '\\', '/', self::$composer_local_repository ) . '\", \"options\": {\"symlink\": false, \"versions\": { \"wp-cli/wp-cli\": \"dev-main\"}}}';
+			$json_config = '{\"type\": \"path\", \"url\": \"' . str_replace( '\\', '/', $local_repo ) . '\", \"options\": {\"symlink\": false, \"versions\": { \"wp-cli/wp-cli\": \"dev-main\"}}}';
 			$this->composer_command( "config repositories.wp-cli \"$json_config\"" );
 		} else {
-			$this->composer_command( "config repositories.wp-cli '{\"type\": \"path\", \"url\": \"" . self::$composer_local_repository . "\", \"options\": {\"symlink\": false, \"versions\": { \"wp-cli/wp-cli\": \"dev-main\"}}}'" );
+			$this->composer_command( "config repositories.wp-cli '{\"type\": \"path\", \"url\": \"" . $local_repo . "\", \"options\": {\"symlink\": false, \"versions\": { \"wp-cli/wp-cli\": \"dev-main\"}}}'" );
 		}
-		$this->variables['COMPOSER_LOCAL_REPOSITORY'] = self::$composer_local_repository;
+		$this->variables['COMPOSER_LOCAL_REPOSITORY'] = $local_repo;
 	}
 
 	public function composer_require_current_wp_cli(): void {
@@ -3761,12 +3801,13 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		if ( $subdir ) {
 			$dir .= trim( $subdir, '/' ) . '/';
 		}
-		$cmd = Utils\esc_cmd(
+		$cfg_file_path = get_cfg_var( 'cfg_file_path' );
+		$cmd           = Utils\esc_cmd(
 			'%s -S %s -t %s -c %s',
 			Utils\get_php_binary(),
 			'localhost:8080',
 			$dir,
-			get_cfg_var( 'cfg_file_path' )
+			is_string( $cfg_file_path ) ? $cfg_file_path : ''
 		);
 
 		// Route requests through the router script of wp-cli/server-command when
@@ -3859,10 +3900,8 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 
 	/**
 	 * Initialize run time logging.
-	 *
-	 * @param BeforeSuiteScope $scope
 	 */
-	private static function log_run_times_before_suite( BeforeSuiteScope $scope ): void {
+	private static function log_run_times_before_suite(): void {
 		self::$suite_start_time = microtime( true );
 
 		Process::$log_run_times = true;
@@ -3875,7 +3914,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		self::$num_top_scenarios = $travis ? 10 : 20;
 
 		// Allow setting of above with "WP_CLI_TEST_LOG_RUN_TIMES=<output_to>[,<num_top_processes>][,<num_top_scenarios>]" formatted env var.
-		if ( preg_match( '/^(stdout|error_log)?(,[0-9]+)?(,[0-9]+)?$/i', self::$log_run_times, $matches ) ) {
+		if ( is_string( self::$log_run_times ) && preg_match( '/^(stdout|error_log)?(,[0-9]+)?(,[0-9]+)?$/i', self::$log_run_times, $matches ) ) {
 			if ( isset( $matches[1] ) ) {
 				self::$output_to = strtolower( $matches[1] );
 			}
@@ -3984,7 +4023,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		$files = scandir( $upd_dir );
 		if ( false === $files ) {
 			$error = error_get_last();
-			throw new RuntimeException( sprintf( "Failed to open updated directory '%s': %s. " . __FILE__ . ':' . __LINE__, $upd_dir, $error['message'] ) );
+			throw new RuntimeException( sprintf( "Failed to open updated directory '%s': %s. " . __FILE__ . ':' . __LINE__, $upd_dir, $error['message'] ?? '' ) );
 		}
 		foreach ( array_diff( $files, [ '.', '..' ] ) as $file ) {
 			$upd_file = $upd_dir . '/' . $file;
@@ -3994,7 +4033,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 				if ( is_dir( $upd_file ) ) {
 					if ( ! file_exists( $cop_file ) && ! mkdir( $cop_file, 0777, true /*recursive*/ ) ) {
 						$error = error_get_last();
-						throw new RuntimeException( sprintf( "Failed to create copy directory '%s': %s. " . __FILE__ . ':' . __LINE__, $cop_file, $error['message'] ) );
+						throw new RuntimeException( sprintf( "Failed to create copy directory '%s': %s. " . __FILE__ . ':' . __LINE__, $cop_file, $error['message'] ?? '' ) );
 					}
 					self::copy_dir( $upd_file, $cop_file );
 				} elseif ( ! file_exists( $upd_file ) ) {
@@ -4005,7 +4044,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 					}
 					if ( ! copy( $upd_file, $cop_file ) ) {
 						$error = error_get_last();
-						throw new RuntimeException( sprintf( "Failed to copy '%s' to '%s': %s. " . __FILE__ . ':' . __LINE__, $upd_file, $cop_file, $error['message'] ) );
+						throw new RuntimeException( sprintf( "Failed to copy '%s' to '%s': %s. " . __FILE__ . ':' . __LINE__, $upd_file, $cop_file, $error['message'] ?? '' ) );
 					}
 				}
 			} elseif ( is_dir( $upd_file ) && ! is_link( $upd_file ) ) {
@@ -4033,13 +4072,14 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 	/**
 	 * Print out stats on the run times of processes and scenarios.
 	 */
-	private static function log_run_times_after_suite( AfterSuiteScope $scope ): void {
+	private static function log_run_times_after_suite(): void {
 
 		$suite = '';
 		if ( self::$scenario_run_times ) {
 			// Grandparent directory is first part of key.
 			$keys  = array_keys( self::$scenario_run_times );
-			$suite = substr( $keys[0], 0, strpos( $keys[0], ' ' ) );
+			$space = strpos( $keys[0], ' ' );
+			$suite = false !== $space ? substr( $keys[0], 0, $space ) : '';
 		}
 
 		$run_from = Path::basename( dirname( __DIR__, 2 ) );
@@ -4106,7 +4146,8 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 		$tops = array_slice( self::$scenario_run_times, 0, self::$num_top_scenarios, true );
 
 		$scenario_runtime_callback = static function ( $k, $v, $i ) {
-			return sprintf( ' %3d. %7.3f %s', $i + 1, round( $v, 3 ), substr( $k, strpos( $k, ' ' ) + 1 ) );
+			$space = strpos( $k, ' ' );
+			return sprintf( ' %3d. %7.3f %s', $i + 1, round( $v, 3 ), false !== $space ? substr( $k, $space + 1 ) : $k );
 		};
 
 		$log .= PHP_EOL . 'Top ' . self::$num_top_scenarios . ' (of ' . self::$scenario_count . ") scenario run times for '$suite'";
@@ -4141,7 +4182,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 	private static function log_proc_method_run_time( $key, $start_time ): void {
 		$run_time = microtime( true ) - $start_time;
 		if ( ! isset( self::$proc_method_run_times[ $key ] ) ) {
-			self::$proc_method_run_times[ $key ] = [ 0, 0 ];
+			self::$proc_method_run_times[ $key ] = [ 0.0, 0 ];
 		}
 		self::$proc_method_run_times[ $key ][0] += $run_time;
 		++self::$proc_method_run_times[ $key ][1];

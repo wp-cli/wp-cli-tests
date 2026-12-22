@@ -578,7 +578,7 @@ PHP;
 
 				$decoded = explode( "\n", $stdout );
 				$this->assertCount( 2, $decoded, "Unexpected output: {$stdout} (stderr: {$stderr})" );
-				$this->assertSame( $isolated_real, realpath( (string) $decoded[0] ), "Child PHP resolved '{$decoded[0]}' instead of '{$isolated_real}'." );
+				$this->assertSame( $isolated_real, realpath( $decoded[0] ), "Child PHP resolved '{$decoded[0]}' instead of '{$isolated_real}'." );
 				$this->assertSame( 'wp-cli-scan-marker', $decoded[1], 'Original PHP_INI_SCAN_DIR from XDEBUG_HANDLER_SETTINGS must be preserved.' );
 			} finally {
 				if ( $blocked_created && is_dir( $blocked_scan_dir ) ) {
@@ -627,8 +627,8 @@ PHP;
 			}
 		}
 
-		$this->assertNotEmpty( $worker0 );
-		$this->assertNotEmpty( $worker1 );
+		$this->assertNotSame( [], $worker0 );
+		$this->assertNotSame( [], $worker1 );
 
 		// Shared-resource scenario (PHP built-in web server in a.feature) must stay on worker 0.
 		$server_path = null;
@@ -657,7 +657,7 @@ PHP;
 			$this->assertSame( 0, $result['exit_code'], $result['output'] );
 
 			$shard = $this->get_shard_scenarios();
-			$this->assertNotEmpty( $shard, "Shard {$index} of 3 got no scenarios." );
+			$this->assertNotSame( [], $shard, "Shard {$index} of 3 got no scenarios." );
 			$this->assertStringContainsString( sprintf( 'Running shard %d of 3, with %d of %d scenarios.', $index, count( $shard ), count( $expected ) ), $result['output'] );
 
 			$picked = array_merge( $picked, $shard );
@@ -940,7 +940,8 @@ PHP;
 		$failures_file = $this->child_tmp_dir . '/wp-cli-test-parallel-failures.scenarios';
 
 		// Locate exact line numbers of each scenario and outline example row.
-		$lines               = (array) file( $this->temp_dir . '/features/rerun.feature', FILE_IGNORE_NEW_LINES );
+		$lines = file( $this->temp_dir . '/features/rerun.feature', FILE_IGNORE_NEW_LINES );
+		$this->assertIsArray( $lines );
 		$cheap_line          = null;
 		$expensive_line      = null;
 		$outline_example_row = null;
@@ -1012,7 +1013,8 @@ PHP;
 		$contents .= "  Scenario: Light\n    " . implode( "\n    ", array_fill( 0, 4, 'Given a WP install with Composer' ) ) . "\n";
 		file_put_contents( $this->temp_dir . '/features/mixed.feature', $contents );
 
-		$lines      = (array) file( $this->temp_dir . '/features/mixed.feature', FILE_IGNORE_NEW_LINES );
+		$lines = file( $this->temp_dir . '/features/mixed.feature', FILE_IGNORE_NEW_LINES );
+		$this->assertIsArray( $lines );
 		$path_by_id = [];
 		foreach ( $lines as $index => $line ) {
 			if ( preg_match( '/^\s*Scenario:\s*(\S+)/', $line, $match ) ) {
@@ -1112,7 +1114,7 @@ PHP;
 
 		// Temporary shard-preservation file must be cleaned up.
 		$leftover = glob( $this->child_tmp_dir . '/wp-cli-test-shard-*' );
-		$this->assertEmpty( $leftover );
+		$this->assertSame( [], is_array( $leftover ) ? $leftover : [] );
 	}
 
 	public function test_all_shared_suite_skips_empty_worker_buckets_on_host_fallback(): void {
@@ -1512,6 +1514,7 @@ PHP;
 
 		$host_behat_args = [ '--tags=~@require-extension-nonexistent_ext_for_test' ];
 		$cwd             = getcwd();
+		$this->assertNotNull( $this->temp_dir );
 		chdir( $this->temp_dir );
 		try {
 			$this->assertFalse(
@@ -1561,6 +1564,7 @@ GHERKIN;
 		file_put_contents( $this->temp_dir . '/features/outline.feature', $contents . "\n" );
 
 		$cwd = getcwd();
+		$this->assertNotNull( $this->temp_dir );
 		chdir( $this->temp_dir );
 		try {
 			// Incompatible repeated tag filters across separate Examples tables must match zero scenarios.
@@ -2394,7 +2398,7 @@ GHERKIN;
 		// Every scenario appears exactly once across shared + chunks.
 		$all = $plan['shared'];
 		foreach ( $plan['chunks'] as $chunk ) {
-			$this->assertNotEmpty( $chunk );
+			$this->assertNotSame( [], $chunk );
 			$all = array_merge( $all, $chunk );
 		}
 		$expected = array_column( $scenarios, 'path' );
@@ -3630,8 +3634,11 @@ SH;
 		);
 
 		$paths = [];
-		foreach ( glob( $this->temp_dir . '/features/*.feature' ) as $file ) {
+		$files = glob( $this->temp_dir . '/features/*.feature' );
+		$this->assertIsArray( $files );
+		foreach ( $files as $file ) {
 			$lines = file( $file );
+			$this->assertIsArray( $lines );
 			foreach ( $lines as $number => $line ) {
 				if ( preg_match( '/^\s*Scenario( Outline)?:/', $line ) ) {
 					$paths[] = 'features/' . basename( $file ) . ':' . ( $number + 1 );
@@ -3870,7 +3877,7 @@ SH;
 			$user_args
 		);
 		$command      = version_compare( PHP_VERSION, '7.4', '>=' )
-			? $command_args
+			? array_values( $command_args )
 			: wp_cli_tests_proc_open_command( implode( ' ', array_map( 'escapeshellarg', $command_args ) ) );
 
 		$output_file = (string) $this->runner_tmp_dir . DIRECTORY_SEPARATOR . uniqid( 'runner-output-', true ) . '.log';
@@ -3953,6 +3960,7 @@ SH;
 			\RecursiveIteratorIterator::CHILD_FIRST
 		);
 		foreach ( $items as $item ) {
+			/** @var \SplFileInfo $item */
 			$item->isDir() && ! $item->isLink() ? rmdir( (string) $item ) : unlink( (string) $item );
 		}
 		rmdir( $dir );

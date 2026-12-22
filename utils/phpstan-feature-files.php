@@ -36,7 +36,7 @@ const MANIFEST_FILE = 'manifest.json';
  * `namespace` statements in a block a fatal error, so a tag the block brings
  * along itself is dropped instead of being kept in place.
  *
- * @param array{start: int, end: int, lines: array<int, string>} $block Block to render.
+ * @param array{start: int, end: int, lines: array<int, string>, from_step?: bool, has_php_tag?: bool} $block Block to render.
  * @return string Source of the standalone PHP file.
  */
 function render_block( array $block ) {
@@ -88,6 +88,7 @@ function render_block( array $block ) {
 function get_parse_error( $source ) {
 	try {
 		// The tokens are of no interest here, only whether the source parses at all.
+		// @phpstan-ignore function.resultUnused (Called with TOKEN_PARSE solely to throw ParseError on invalid syntax.)
 		token_get_all( $source, TOKEN_PARSE );
 	} catch ( ParseError $exception ) {
 		return $exception->getMessage();
@@ -198,7 +199,7 @@ function get_declared_symbols( $source ) {
 /**
  * Distribute blocks over batches that do not declare the same symbol twice.
  *
- * @param array<int, array{symbols: string[]}> $blocks Blocks to distribute.
+ * @param array<int, array{feature?: string, name?: string, source?: string, symbols: string[]}> $blocks Blocks to distribute.
  * @return int[] Batch number for each block, keyed by the block's key.
  */
 function assign_batches( array $blocks ) {
@@ -268,7 +269,7 @@ function extract_feature_php( $source_dir, $target_dir ) {
 		}
 
 		foreach ( $found as $block ) {
-			$source = render_block( $block );
+			$source = \WP_CLI\Tests\render_block( $block );
 			$error  = get_parse_error( $source );
 
 			if ( null !== $error ) {
@@ -363,6 +364,7 @@ function read_manifest( $target_dir ) {
 
 	$manifest['skipped'] = isset( $manifest['skipped'] ) && is_array( $manifest['skipped'] ) ? $manifest['skipped'] : [];
 
+	/** @var array{source_dir: string, blocks: array<string, string>, skipped: array<int, array{file: string, line: int, reason: string}>} $manifest */
 	return $manifest;
 }
 
@@ -400,7 +402,9 @@ function map_errors( array $blocks, $target_dir, array $results ) {
 	foreach ( $results as $result ) {
 		if ( isset( $result['errors'] ) && is_array( $result['errors'] ) ) {
 			foreach ( $result['errors'] as $error ) {
-				$generic[] = (string) $error;
+				if ( is_scalar( $error ) ) {
+					$generic[] = (string) $error;
+				}
 			}
 		}
 
@@ -429,7 +433,7 @@ function map_errors( array $blocks, $target_dir, array $results ) {
 				$errors[ $feature ] = [];
 			}
 
-			if ( ! isset( $file['messages'] ) || ! is_array( $file['messages'] ) ) {
+			if ( ! is_array( $file ) || ! isset( $file['messages'] ) || ! is_array( $file['messages'] ) ) {
 				continue;
 			}
 
@@ -439,9 +443,9 @@ function map_errors( array $blocks, $target_dir, array $results ) {
 				}
 
 				$errors[ $feature ][] = [
-					'line'       => isset( $message['line'] ) ? (int) $message['line'] : 0,
-					'message'    => isset( $message['message'] ) ? (string) $message['message'] : '',
-					'identifier' => isset( $message['identifier'] ) ? (string) $message['identifier'] : '',
+					'line'       => isset( $message['line'] ) && is_scalar( $message['line'] ) ? (int) $message['line'] : 0,
+					'message'    => isset( $message['message'] ) && is_scalar( $message['message'] ) ? (string) $message['message'] : '',
+					'identifier' => isset( $message['identifier'] ) && is_scalar( $message['identifier'] ) ? (string) $message['identifier'] : '',
 				];
 			}
 		}

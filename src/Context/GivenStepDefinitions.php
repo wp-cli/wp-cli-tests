@@ -50,7 +50,7 @@ trait GivenStepDefinitions {
 		}
 
 		// Mac OS X can prefix the `/var` folder to turn it into `/private/var`.
-		$dir = preg_replace( '|^/private/var/|', '/var/', $dir );
+		$dir = preg_replace( '|^/private/var/|', '/var/', $dir ) ?? $dir;
 
 		$temp_dir_original = Path::normalize( sys_get_temp_dir() );
 		$temp_dir_real     = realpath( sys_get_temp_dir() );
@@ -58,8 +58,8 @@ trait GivenStepDefinitions {
 		$dir               = Path::normalize( $dir );
 
 		// Also normalize temp dir for Mac OS X.
-		$temp_dir_original = preg_replace( '|^/private/var/|', '/var/', $temp_dir_original );
-		$temp_dir_real     = preg_replace( '|^/private/var/|', '/var/', $temp_dir_real );
+		$temp_dir_original = preg_replace( '|^/private/var/|', '/var/', $temp_dir_original ) ?? $temp_dir_original;
+		$temp_dir_real     = preg_replace( '|^/private/var/|', '/var/', $temp_dir_real ) ?? $temp_dir_real;
 
 		$is_windows = Utils\is_windows();
 
@@ -168,7 +168,7 @@ trait GivenStepDefinitions {
 	#[Given( '/^"([^"]+)" replaced with "([^"]+)" in the ([^\s]+) file$/' )]
 	public function given_string_replaced_with_string_in_a_specific_file( $search, $replace, $path ): void {
 		$full_path = $this->variables['RUN_DIR'] . "/$path";
-		$contents  = file_get_contents( $full_path );
+		$contents  = (string) file_get_contents( $full_path );
 		$contents  = str_replace( $search, $replace, $contents );
 		file_put_contents( $full_path, $contents );
 	}
@@ -527,7 +527,7 @@ FILE;
 	public function given_a_custom_wp_directory(): void {
 		$wp_config_path = $this->variables['RUN_DIR'] . '/wp-config.php';
 
-		$wp_config_code = file_get_contents( $wp_config_path );
+		$wp_config_code = (string) file_get_contents( $wp_config_path );
 
 		$this->move_files( 'wp-content', 'my-content' );
 		$this->add_line_to_wp_config(
@@ -558,7 +558,7 @@ FILE;
 			$file_contents = str_replace(
 				'mu-plugins/',
 				'../my-mu-plugins/',
-				file_get_contents( $db_dropin )
+				(string) file_get_contents( $db_dropin )
 			);
 
 			file_put_contents( $db_dropin, $file_contents );
@@ -620,7 +620,7 @@ FILE;
 		if ( $output_filter ) {
 			$output_filter = '/' . trim( str_replace( '%s', '(.+[^\b])', $output_filter ), "' " ) . '/';
 			if ( false !== preg_match( $output_filter, $this->result->$stream, $matches ) ) {
-				$output = array_pop( $matches );
+				$output = (string) array_pop( $matches );
 			} else {
 				$output = '';
 			}
@@ -687,12 +687,12 @@ FILE;
 	 */
 	#[Given( '/^save the (.+) file ([\'].+[^\'])?as \{(\w+)\}$/' )]
 	public function given_saved_a_specific_file( $filepath, $output_filter, $key ): void {
-		$full_file = file_get_contents( $this->replace_variables( $filepath ) );
+		$full_file = (string) file_get_contents( $this->replace_variables( $filepath ) );
 
 		if ( $output_filter ) {
 			$output_filter = '/' . trim( str_replace( '%s', '(.+[^\b])', $output_filter ), "' " ) . '/';
 			if ( false !== preg_match( $output_filter, $full_file, $matches ) ) {
-				$output = array_pop( $matches );
+				$output = (string) array_pop( $matches );
 			} else {
 				$output = '';
 			}
@@ -717,7 +717,7 @@ FILE;
 	public function given_a_misconfigured_wp_content_dir_constant_directory(): void {
 		$wp_config_path = $this->variables['RUN_DIR'] . '/wp-config.php';
 
-		$wp_config_code = file_get_contents( $wp_config_path );
+		$wp_config_code = (string) file_get_contents( $wp_config_path );
 
 		$this->add_line_to_wp_config(
 			$wp_config_code,

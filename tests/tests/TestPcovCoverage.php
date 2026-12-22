@@ -190,6 +190,7 @@ class TestPcovCoverage extends TestCase {
 		);
 
 		foreach ( $items as $item ) {
+			/** @var \SplFileInfo $item */
 			if ( $item->isDir() ) {
 				rmdir( $item->getPathname() );
 			} else {
@@ -262,6 +263,7 @@ class TestPcovCoverage extends TestCase {
 				'xdebug_legacy'  => $xdebug_legacy_class,
 			]
 		);
+		$this->assertInstanceOf( \stdClass::class, $driver );
 		$this->assertSame( 'early-v9-factory', $driver->source );
 		$this->assertSame( $filter, $driver->filter );
 
@@ -344,7 +346,8 @@ class TestPcovCoverage extends TestCase {
 			// Verify default binary discovery remains cached across repeated calls with WP_CLI_BIN_DIR unset.
 			$bin_first  = FeatureContext::get_bin_path();
 			$bin_second = FeatureContext::get_bin_path();
-			$this->assertNotEmpty( $bin_first );
+			$this->assertIsString( $bin_first );
+			$this->assertNotSame( '', $bin_first );
 			$this->assertSame( $bin_first, $bin_second );
 
 			// Suite 1: shell-only (produces no coverage files), then merges & resets state.
@@ -726,7 +729,8 @@ PHP
 		$this->assertStringContainsString( $canonical_external, $raw_xml );
 		$line_coverage = $raw_coverage->getData()->lineCoverage();
 		$this->assertArrayHasKey( $canonical_external, $line_coverage );
-		$this->assertNotEmpty( $line_coverage[ $canonical_external ][4] );
+		$this->assertIsArray( $line_coverage[ $canonical_external ][4] );
+		$this->assertNotSame( [], $line_coverage[ $canonical_external ][4] );
 	}
 
 	public function test_empty_project_filter_retains_all_waiting_files_like_pcov_driver(): void {
@@ -877,6 +881,7 @@ PHP
 			$this->assertDirectoryDoesNotExist( $run_dir );
 
 			$xml = (string) file_get_contents( $report );
+			$this->assertNotSame( '', $xml );
 			$doc = new DOMDocument();
 			$doc->loadXML( $xml );
 
@@ -1005,8 +1010,10 @@ PHP
 		// Ensure coverage hits were actually recorded (not all uncovered).
 		$raw_line_coverage = $raw_coverage->getData()->lineCoverage();
 		$this->assertArrayHasKey( $covered, $raw_line_coverage );
-		$this->assertNotEmpty( $raw_line_coverage[ $covered ][8] );
-		$this->assertNotEmpty( $raw_line_coverage[ $covered ][12] );
+		$this->assertIsArray( $raw_line_coverage[ $covered ][8] );
+		$this->assertNotSame( [], $raw_line_coverage[ $covered ][8] );
+		$this->assertIsArray( $raw_line_coverage[ $covered ][12] );
+		$this->assertNotSame( [], $raw_line_coverage[ $covered ][12] );
 		$this->assertSame( [], $raw_line_coverage[ $covered ][21] );
 	}
 
@@ -1068,9 +1075,12 @@ PHP
 
 		$line_coverage = $merged_coverage->getData()->lineCoverage();
 		$this->assertArrayHasKey( $covered, $line_coverage );
-		$this->assertNotEmpty( $line_coverage[ $covered ][8] );
-		$this->assertNotEmpty( $line_coverage[ $covered ][9] );
-		$this->assertNotEmpty( $line_coverage[ $covered ][21] );
+		$this->assertIsArray( $line_coverage[ $covered ][8] );
+		$this->assertNotSame( [], $line_coverage[ $covered ][8] );
+		$this->assertIsArray( $line_coverage[ $covered ][9] );
+		$this->assertNotSame( [], $line_coverage[ $covered ][9] );
+		$this->assertIsArray( $line_coverage[ $covered ][21] );
+		$this->assertNotSame( [], $line_coverage[ $covered ][21] );
 		$this->assertSame( [], $line_coverage[ $covered ][12] );
 	}
 
@@ -1180,6 +1190,7 @@ PHP
 		$doc->preserveWhiteSpace = false;
 		// phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- Native DOMDocument property.
 		$doc->formatOutput = true;
+		$this->assertNotSame( '', $xml );
 		$doc->loadXML( $xml );
 
 		$coverage = $doc->getElementsByTagName( 'coverage' )->item( 0 );
