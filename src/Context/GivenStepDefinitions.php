@@ -620,7 +620,7 @@ FILE;
 		if ( $output_filter ) {
 			$output_filter = '/' . trim( str_replace( '%s', '(.+[^\b])', $output_filter ), "' " ) . '/';
 			if ( false !== preg_match( $output_filter, $this->result->$stream, $matches ) ) {
-				$output = array_pop( $matches );
+				$output = (string) array_pop( $matches );
 			} else {
 				$output = '';
 			}

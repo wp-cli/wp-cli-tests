@@ -30,7 +30,7 @@ const FIXABLE_EXTRACTED_FILE_PATTERN = '/^(.*\.feature)_L(\d+)_E(\d+)_(HASPHP|NO
  * block brings along stays where it is. A fix is written back into the feature
  * file, so the checked copy has to line up with the block it came from.
  *
- * @param array{start: int, lines: array<int, string>, has_php_tag: bool} $block Block to render.
+ * @param array{start: int, end?: int, lines: array<int, string>, from_step?: bool, has_php_tag: bool} $block Block to render.
  * @return string Source of the standalone PHP file.
  */
 function render_fixable_block( array $block ) {

@@ -36,7 +36,7 @@ const MANIFEST_FILE = 'manifest.json';
  * `namespace` statements in a block a fatal error, so a tag the block brings
  * along itself is dropped instead of being kept in place.
  *
- * @param array{start: int, end: int, lines: array<int, string>} $block Block to render.
+ * @param array{start: int, end: int, lines: array<int, string>, from_step?: bool, has_php_tag?: bool} $block Block to render.
  * @return string Source of the standalone PHP file.
  */
 function render_block( array $block ) {
@@ -199,7 +199,7 @@ function get_declared_symbols( $source ) {
 /**
  * Distribute blocks over batches that do not declare the same symbol twice.
  *
- * @param array<int, array{symbols: string[]}> $blocks Blocks to distribute.
+ * @param array<int, array{feature?: string, name?: string, source?: string, symbols: string[]}> $blocks Blocks to distribute.
  * @return int[] Batch number for each block, keyed by the block's key.
  */
 function assign_batches( array $blocks ) {

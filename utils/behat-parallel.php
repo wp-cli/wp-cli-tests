@@ -1790,9 +1790,10 @@ function wp_cli_tests_run_worker( $config_file, $worker_index ) {
 		);
 	};
 
+	/** @var Closure(string, string): void $run_scenario_file */
 	$run_scenario_file = static function (
-		$scenario_file,
-		$chunk_suffix
+		string $scenario_file,
+		string $chunk_suffix
 	) use (
 		$command_prefix,
 		$coverage_prefix,

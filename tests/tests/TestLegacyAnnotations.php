@@ -51,7 +51,8 @@ class TestLegacyAnnotations extends TestCase {
 		$files = glob( dirname( __DIR__, 2 ) . '/src/Context/*.php' );
 		$found = 0;
 
-		$this->assertNotEmpty( $files );
+		$this->assertIsArray( $files );
+		$this->assertNotSame( [], $files );
 
 		foreach ( $files as $file ) {
 			foreach ( (array) file( $file, FILE_IGNORE_NEW_LINES ) as $number => $line ) {

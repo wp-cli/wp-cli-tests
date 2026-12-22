@@ -1930,7 +1930,7 @@ PHP;
 		// Test performance statistics - useful for detecting slow tests.
 		self::$log_run_times = getenv( 'WP_CLI_TEST_LOG_RUN_TIMES' );
 		if ( false !== self::$log_run_times ) {
-			self::log_run_times_before_suite( $scope );
+			self::log_run_times_before_suite();
 		}
 		self::$behat_run_dir = (string) getcwd();
 
@@ -1966,7 +1966,7 @@ PHP;
 		}
 
 		if ( self::$log_run_times ) {
-			self::log_run_times_after_suite( $scope );
+			self::log_run_times_after_suite();
 		}
 
 		self::merge_coverage_reports();
@@ -2540,7 +2540,11 @@ PHP;
 			self::log_proc_method_run_time( 'run_sql ' . $sql_cmd, $start_time );
 		}
 
-		return array_combine( [ 'stdout', 'stderr', 'exit_code' ], $result );
+		return [
+			'stdout'    => $result[0],
+			'stderr'    => $result[1],
+			'exit_code' => $result[2],
+		];
 	}
 
 	public function create_db(): void {
@@ -3896,10 +3900,8 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 
 	/**
 	 * Initialize run time logging.
-	 *
-	 * @param BeforeSuiteScope $scope
 	 */
-	private static function log_run_times_before_suite( BeforeSuiteScope $scope ): void {
+	private static function log_run_times_before_suite(): void {
 		self::$suite_start_time = microtime( true );
 
 		Process::$log_run_times = true;
@@ -4070,7 +4072,7 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 	/**
 	 * Print out stats on the run times of processes and scenarios.
 	 */
-	private static function log_run_times_after_suite( AfterSuiteScope $scope ): void {
+	private static function log_run_times_after_suite(): void {
 
 		$suite = '';
 		if ( self::$scenario_run_times ) {

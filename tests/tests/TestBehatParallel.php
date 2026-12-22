@@ -627,8 +627,8 @@ PHP;
 			}
 		}
 
-		$this->assertNotEmpty( $worker0 );
-		$this->assertNotEmpty( $worker1 );
+		$this->assertNotSame( [], $worker0 );
+		$this->assertNotSame( [], $worker1 );
 
 		// Shared-resource scenario (PHP built-in web server in a.feature) must stay on worker 0.
 		$server_path = null;
@@ -657,7 +657,7 @@ PHP;
 			$this->assertSame( 0, $result['exit_code'], $result['output'] );
 
 			$shard = $this->get_shard_scenarios();
-			$this->assertNotEmpty( $shard, "Shard {$index} of 3 got no scenarios." );
+			$this->assertNotSame( [], $shard, "Shard {$index} of 3 got no scenarios." );
 			$this->assertStringContainsString( sprintf( 'Running shard %d of 3, with %d of %d scenarios.', $index, count( $shard ), count( $expected ) ), $result['output'] );
 
 			$picked = array_merge( $picked, $shard );
@@ -1114,7 +1114,7 @@ PHP;
 
 		// Temporary shard-preservation file must be cleaned up.
 		$leftover = glob( $this->child_tmp_dir . '/wp-cli-test-shard-*' );
-		$this->assertEmpty( $leftover );
+		$this->assertSame( [], is_array( $leftover ) ? $leftover : [] );
 	}
 
 	public function test_all_shared_suite_skips_empty_worker_buckets_on_host_fallback(): void {
@@ -2398,7 +2398,7 @@ GHERKIN;
 		// Every scenario appears exactly once across shared + chunks.
 		$all = $plan['shared'];
 		foreach ( $plan['chunks'] as $chunk ) {
-			$this->assertNotEmpty( $chunk );
+			$this->assertNotSame( [], $chunk );
 			$all = array_merge( $all, $chunk );
 		}
 		$expected = array_column( $scenarios, 'path' );

@@ -153,7 +153,6 @@ trait Support {
 				$message = $output;
 			}
 
-			$action_message = '';
 			switch ( $action ) {
 				case 'be':
 					$action_message = 'Output does not exactly match expected string:';
