@@ -14,7 +14,7 @@ require_once __DIR__ . '/feature-php-blocks.php';
 /**
  * Pattern matching the file names created during extraction.
  */
-const EXTRACTED_FILE_PATTERN = '/^(.*\.feature)_L(\d+)_E(\d+)_(HASPHP|NOPHP)\.php$/';
+const FIXABLE_EXTRACTED_FILE_PATTERN = '/^(.*\.feature)_L(\d+)_E(\d+)_(HASPHP|NOPHP)\.php$/';
 
 /**
  * Turn a PHP block into the source of a standalone PHP file.
@@ -62,7 +62,7 @@ function render_fixable_block( array $block ) {
  * @param string $target_dir Target directory to output extracted .php files.
  * @return bool Whether extraction completed successfully.
  */
-function extract_feature_php( $source_dir, $target_dir ) {
+function extract_fixable_feature_php( $source_dir, $target_dir ) {
 	$source_dir = rtrim( str_replace( '\\', '/', $source_dir ), '/' );
 	$target_dir = rtrim( str_replace( '\\', '/', $target_dir ), '/' );
 
@@ -125,7 +125,7 @@ function extract_feature_php( $source_dir, $target_dir ) {
 		}
 	}
 
-	remove_extracted_files( $target_dir, EXTRACTED_FILE_PATTERN, $keep );
+	remove_extracted_files( $target_dir, FIXABLE_EXTRACTED_FILE_PATTERN, $keep );
 
 	return $success;
 }
@@ -232,7 +232,7 @@ function update_feature_php( $source_dir, $target_dir ) {
 			$temp_filepath = str_replace( '\\', '/', $file->getPathname() );
 			$temp_filename = $file->getFilename();
 
-			if ( ! preg_match( EXTRACTED_FILE_PATTERN, $temp_filename, $matches ) ) {
+			if ( ! preg_match( FIXABLE_EXTRACTED_FILE_PATTERN, $temp_filename, $matches ) ) {
 				continue;
 			}
 
@@ -353,6 +353,10 @@ function update_feature_php( $source_dir, $target_dir ) {
 	return $success;
 }
 
+if ( ! isset( $argv[0] ) || false === realpath( $argv[0] ) || realpath( $argv[0] ) !== realpath( __FILE__ ) ) {
+	return;
+}
+
 $wp_cli_tests_args   = array_slice( $argv, 1 );
 $wp_cli_tests_action = 'extract';
 
@@ -374,4 +378,4 @@ if ( 'update' === $wp_cli_tests_action ) {
 	exit( update_feature_php( $wp_cli_tests_source, $wp_cli_tests_target ) ? 0 : 1 );
 }
 
-exit( extract_feature_php( $wp_cli_tests_source, $wp_cli_tests_target ) ? 0 : 1 );
+exit( extract_fixable_feature_php( $wp_cli_tests_source, $wp_cli_tests_target ) ? 0 : 1 );

@@ -542,6 +542,10 @@ function report_feature_php( $target_dir, array $json_files ) {
 	return false;
 }
 
+if ( ! isset( $argv[0] ) || false === realpath( $argv[0] ) || realpath( $argv[0] ) !== realpath( __FILE__ ) ) {
+	return;
+}
+
 // phpcs:disable WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedVariableFound
 if ( ! function_exists( 'token_get_all' ) ) {
 	fwrite( STDERR, 'The PHP tokenizer extension is required to analyse the PHP blocks in feature files.' . PHP_EOL );
