@@ -16,6 +16,7 @@ namespace WP_CLI\Tests;
 use FilesystemIterator;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
+use SplFileInfo;
 
 /**
  * Bring a path into the form used to compare it against another path.
@@ -139,6 +140,7 @@ function find_feature_files( $source_dir ) {
 	$feature_files = [];
 
 	foreach ( $iterator as $file ) {
+		/** @var SplFileInfo $file */
 		if ( $file->isFile() && 'feature' === $file->getExtension() ) {
 			$feature_files[] = str_replace( '\\', '/', $file->getPathname() );
 		}
@@ -170,14 +172,15 @@ function get_common_indent( array $lines ) {
 		}
 
 		preg_match( '/^[ \t]*/', $line, $matches );
+		$indent = $matches[0] ?? '';
 
 		if ( null === $common ) {
-			$common = $matches[0];
+			$common = $indent;
 			continue;
 		}
 
-		$length = min( strlen( $common ), strlen( $matches[0] ) );
-		while ( $length > 0 && substr( $common, 0, $length ) !== substr( $matches[0], 0, $length ) ) {
+		$length = min( strlen( $common ), strlen( $indent ) );
+		while ( $length > 0 && substr( $common, 0, $length ) !== substr( $indent, 0, $length ) ) {
 			--$length;
 		}
 
@@ -337,6 +340,7 @@ function remove_extracted_files( $target_dir, $pattern, array $keep = [] ) {
 	);
 
 	foreach ( $files as $fileinfo ) {
+		/** @var SplFileInfo $fileinfo */
 		$pathname = $fileinfo->getPathname();
 
 		if ( $fileinfo->isDir() ) {

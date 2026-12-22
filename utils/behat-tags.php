@@ -171,7 +171,7 @@ function get_db_type_and_version() {
 	// If the connection failed, fall back to client binary version.
 	if ( 0 !== $return_code || empty( $version_string ) ) {
 		$client_version_cmd = sprintf( '%s --version 2>/dev/null', escapeshellcmd( $client_binary ) );
-		$version_string     = exec( $client_version_cmd );
+		$version_string     = (string) exec( $client_version_cmd );
 	}
 
 	// Detect database type from server version string.

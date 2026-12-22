@@ -60,6 +60,7 @@ class TestRunnerCaching extends TestCase {
 		);
 
 		foreach ( $iterator as $file ) {
+			/** @var \SplFileInfo $file */
 			if ( $file->isDir() && ! $file->isLink() ) {
 				rmdir( $file->getPathname() );
 			} else {
@@ -617,7 +618,7 @@ PHP;
 		$procs = [];
 		$pipes = [];
 		for ( $i = 0; $i < 2; $i++ ) {
-			$procs[ $i ] = proc_open(
+			$proc = proc_open(
 				$command,
 				[
 					1 => [ 'pipe', 'w' ],
@@ -627,7 +628,8 @@ PHP;
 				$this->project_dir,
 				$env
 			);
-			$this->assertIsResource( $procs[ $i ] );
+			$this->assertIsResource( $proc );
+			$procs[ $i ] = $proc;
 		}
 
 		for ( $i = 0; $i < 2; $i++ ) {

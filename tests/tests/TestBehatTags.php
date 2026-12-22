@@ -46,6 +46,7 @@ class TestBehatTags extends TestCase {
 		);
 
 		foreach ( $iterator as $file ) {
+			/** @var \SplFileInfo $file */
 			if ( $file->isDir() ) {
 				rmdir( $file->getPathname() );
 			} else {

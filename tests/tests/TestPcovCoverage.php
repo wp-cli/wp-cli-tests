@@ -190,6 +190,7 @@ class TestPcovCoverage extends TestCase {
 		);
 
 		foreach ( $items as $item ) {
+			/** @var \SplFileInfo $item */
 			if ( $item->isDir() ) {
 				rmdir( $item->getPathname() );
 			} else {
@@ -262,6 +263,7 @@ class TestPcovCoverage extends TestCase {
 				'xdebug_legacy'  => $xdebug_legacy_class,
 			]
 		);
+		$this->assertInstanceOf( \stdClass::class, $driver );
 		$this->assertSame( 'early-v9-factory', $driver->source );
 		$this->assertSame( $filter, $driver->filter );
 

@@ -6,6 +6,7 @@ use Behat\Gherkin\Node\PyStringNode;
 use Behat\Gherkin\Node\TableNode;
 use Behat\Step\Then;
 use WP_CLI\Path;
+use WP_CLI\ProcessRun;
 use WP_CLI\RequestsLibrary;
 use Exception;
 use RuntimeException;
@@ -13,6 +14,19 @@ use RuntimeException;
 trait ThenStepDefinitions {
 
 	use Support;
+
+	/**
+	 * Return the result of the last command run, or fail if none has run yet.
+	 *
+	 * @throws Exception If no previous command has been run.
+	 */
+	private function get_last_result(): ProcessRun {
+		if ( null === $this->result ) {
+			throw new Exception( 'No previous command.' );
+		}
+
+		return $this->result;
+	}
 
 	/**
 	 * Expect a specific exit code of the previous command.
@@ -31,11 +45,12 @@ trait ThenStepDefinitions {
 	 */
 	#[Then( '/^the return code should( not)? be (\d+)$/' )]
 	public function then_the_return_code_should_be( $not, $return_code ): void {
+		$result = $this->get_last_result();
 		if (
-			( ! $not && (int) $return_code !== $this->result->return_code )
-			|| ( $not && (int) $return_code === $this->result->return_code )
+			( ! $not && (int) $return_code !== $result->return_code )
+			|| ( $not && (int) $return_code === $result->return_code )
 		) {
-			throw new RuntimeException( $this->result . $this->missing_command_hint() );
+			throw new RuntimeException( $result . $this->missing_command_hint() );
 		}
 	}
 
@@ -72,7 +87,8 @@ trait ThenStepDefinitions {
 
 		$expected = $this->replace_variables( (string) $expected );
 
-		$this->check_string( $this->result->$stream, $expected, $action, $this->result, (bool) $strictly );
+		$result = $this->get_last_result();
+		$this->check_string( $result->$stream, $expected, $action, (string) $result, (bool) $strictly );
 	}
 
 	/**
@@ -138,7 +154,7 @@ trait ThenStepDefinitions {
 	 */
 	#[Then( '/^STDOUT should be a table containing rows:$/' )]
 	public function then_stdout_should_be_a_table_containing_rows( TableNode $expected ): void {
-		$output      = $this->normalize_line_endings( $this->result->stdout );
+		$output      = $this->normalize_line_endings( $this->get_last_result()->stdout );
 		$actual_rows = explode( "\n", rtrim( $output, "\n" ) );
 
 		$expected_rows = array();
@@ -173,7 +189,8 @@ trait ThenStepDefinitions {
 	 */
 	#[Then( '/^STDOUT should end with a table containing rows:$/' )]
 	public function then_stdout_should_end_with_a_table_containing_rows( TableNode $expected ): void {
-		$output      = $this->normalize_line_endings( $this->result->stdout );
+		$result      = $this->get_last_result();
+		$output      = $this->normalize_line_endings( $result->stdout );
 		$actual_rows = explode( "\n", rtrim( $output, "\n" ) );
 
 		$expected_rows = array();
@@ -184,7 +201,7 @@ trait ThenStepDefinitions {
 		$start = array_search( $expected_rows[0], $actual_rows, true );
 
 		if ( false === $start ) {
-			throw new Exception( $this->result );
+			throw new Exception( (string) $result );
 		}
 
 		$this->compare_tables( $expected_rows, array_slice( $actual_rows, $start ), $output );
@@ -208,11 +225,12 @@ trait ThenStepDefinitions {
 	 */
 	#[Then( '/^STDOUT should be JSON containing:$/' )]
 	public function then_stdout_should_be_json_containing( PyStringNode $expected ): void {
-		$output   = $this->normalize_line_endings( $this->result->stdout );
+		$result   = $this->get_last_result();
+		$output   = $this->normalize_line_endings( $result->stdout );
 		$expected = $this->normalize_line_endings( $this->replace_variables( (string) $expected ) );
 
 		if ( ! $this->check_that_json_string_contains_json_string( $output, $expected ) ) {
-			$message = (string) $this->result;
+			$message = (string) $result;
 			// Pretty print JSON for better diff readability.
 			$expected_decoded = json_decode( $expected );
 			$actual_decoded   = json_decode( $output );
@@ -248,24 +266,29 @@ trait ThenStepDefinitions {
 	 */
 	#[Then( '/^STDOUT should be a JSON array containing:$/' )]
 	public function then_stdout_should_be_a_json_array_containing( PyStringNode $expected ): void {
-		$output   = $this->normalize_line_endings( $this->result->stdout );
+		$result   = $this->get_last_result();
+		$output   = $this->normalize_line_endings( $result->stdout );
 		$expected = $this->normalize_line_endings( $this->replace_variables( (string) $expected ) );
 
 		$actual_values   = $this->normalize_line_endings_in_data( json_decode( $output ) );
 		$expected_values = $this->normalize_line_endings_in_data( json_decode( $expected ) );
 
+		if ( ! is_array( $expected_values ) || ! is_array( $actual_values ) ) {
+			throw new Exception( (string) $result );
+		}
+
+		/** @var array<int|string, scalar|null> $expected_values */
+		/** @var array<int|string, scalar|null> $actual_values */
 		$missing = array_diff( $expected_values, $actual_values );
 		if ( ! empty( $missing ) ) {
-			$message = (string) $this->result;
+			$message = (string) $result;
 			// Pretty print JSON arrays for better diff readability.
-			if ( null !== $expected_values && null !== $actual_values ) {
-				$expected_json = json_encode( $expected_values, JSON_PRETTY_PRINT );
-				$actual_json   = json_encode( $actual_values, JSON_PRETTY_PRINT );
-				if ( false !== $expected_json && false !== $actual_json ) {
-					$diff = $this->generate_diff( $expected_json, $actual_json );
-					if ( ! empty( $diff ) ) {
-						$message .= "\n\n" . $diff;
-					}
+			$expected_json = json_encode( $expected_values, JSON_PRETTY_PRINT );
+			$actual_json   = json_encode( $actual_values, JSON_PRETTY_PRINT );
+			if ( false !== $expected_json && false !== $actual_json ) {
+				$diff = $this->generate_diff( $expected_json, $actual_json );
+				if ( ! empty( $diff ) ) {
+					$message .= "\n\n" . $diff;
 				}
 			}
 			throw new Exception( $message );
@@ -287,7 +310,8 @@ trait ThenStepDefinitions {
 	 */
 	#[Then( '/^STDOUT should be CSV containing:$/' )]
 	public function then_stdout_should_be_csv_containing( TableNode $expected ): void {
-		$output = $this->normalize_line_endings( $this->result->stdout );
+		$result = $this->get_last_result();
+		$output = $this->normalize_line_endings( $result->stdout );
 
 		$expected_rows = $expected->getRows();
 		foreach ( $expected_rows as &$row ) {
@@ -331,7 +355,8 @@ trait ThenStepDefinitions {
 	 */
 	#[Then( '/^STDOUT should be YAML containing:$/' )]
 	public function then_stdout_should_be_yaml_containing( PyStringNode $expected ): void {
-		$output   = $this->normalize_line_endings( $this->result->stdout );
+		$result   = $this->get_last_result();
+		$output   = $this->normalize_line_endings( $result->stdout );
 		$expected = $this->normalize_line_endings( $this->replace_variables( (string) $expected ) );
 
 		if ( ! $this->check_that_yaml_string_contains_yaml_string( $output, $expected ) ) {
@@ -384,11 +409,12 @@ trait ThenStepDefinitions {
 	#[Then( '/^(STDOUT|STDERR) should not be empty$/' )]
 	public function then_stdout_stderr_should_not_be_empty( $stream ): void {
 
+		$result = $this->get_last_result();
 		$stream = strtolower( $stream );
-		$output = $this->normalize_line_endings( $this->result->$stream );
+		$output = $this->normalize_line_endings( $result->$stream );
 
 		if ( '' === rtrim( $output, "\n" ) ) {
-			throw new Exception( $this->result );
+			throw new Exception( (string) $result );
 		}
 	}
 
@@ -410,11 +436,12 @@ trait ThenStepDefinitions {
 	 */
 	#[Then( '/^(STDOUT|STDERR) should be a version string (<|<=|>|>=|==|=|!=|<>) ([+\w.{}-]+)$/' )]
 	public function then_stdout_stderr_should_be_a_specific_version_string( $stream, $operator, $goal_ver ): void {
+		$result   = $this->get_last_result();
 		$goal_ver = $this->replace_variables( $goal_ver );
 		$stream   = strtolower( $stream );
-		$output   = $this->normalize_line_endings( $this->result->$stream );
+		$output   = $this->normalize_line_endings( $result->$stream );
 		if ( false === version_compare( trim( $output, "\n" ), $goal_ver, $operator ) ) {
-			throw new Exception( $this->result );
+			throw new Exception( (string) $result );
 		}
 	}
 
@@ -488,9 +515,10 @@ trait ThenStepDefinitions {
 				$expected = $this->replace_variables( (string) $expected );
 				$contents = '';
 				if ( 'file' === $type ) {
-					$contents = file_get_contents( $path );
+					$contents = (string) file_get_contents( $path );
 				} elseif ( 'directory' === $type ) {
 					$files = glob( rtrim( $path, '/' ) . '/*' );
+					$files = false !== $files ? $files : [];
 					foreach ( $files as &$file ) {
 						$file = str_replace( $path . '/', '', $file );
 					}
@@ -524,7 +552,7 @@ trait ThenStepDefinitions {
 		if ( '/' !== $path[0] ) {
 			$path = $this->variables['RUN_DIR'] . "/$path";
 		}
-		$contents = $this->normalize_line_endings( file_get_contents( $path ) );
+		$contents = $this->normalize_line_endings( (string) file_get_contents( $path ) );
 		if ( $not ) {
 			$this->assert_not_regex( $expected, $contents );
 		} else {

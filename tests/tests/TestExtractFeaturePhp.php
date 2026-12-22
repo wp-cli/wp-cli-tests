@@ -260,6 +260,7 @@ class TestExtractFeaturePhp extends FeatureFilesTestCase {
 			new \RecursiveDirectoryIterator( $this->temp_dir, \FilesystemIterator::SKIP_DOTS )
 		);
 		foreach ( $iterator as $file ) {
+			/** @var \SplFileInfo $file */
 			if ( $file->isFile() && 'php' === $file->getExtension() ) {
 				$extracted_files[] = $file->getPathname();
 			}

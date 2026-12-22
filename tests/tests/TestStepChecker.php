@@ -325,7 +325,8 @@ LISTING;
 			file_put_contents( $dir . '/behat.yml', "imports:\n  - filtered.yml\n" );
 			$this->assertTrue( StepChecker::config_may_filter( [], $dir, '' ) );
 		} finally {
-			array_map( 'unlink', (array) glob( $dir . '/*' ) );
+			$files = glob( $dir . '/*' );
+			array_map( 'unlink', false !== $files ? $files : [] );
 			rmdir( $dir );
 		}
 	}

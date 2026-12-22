@@ -81,6 +81,7 @@ abstract class FeatureFilesTestCase extends TestCase {
 		);
 
 		foreach ( $iterator as $file ) {
+			/** @var \SplFileInfo $file */
 			if ( $file->isDir() ) {
 				rmdir( $file->getPathname() );
 			} else {
@@ -166,6 +167,7 @@ abstract class FeatureFilesTestCase extends TestCase {
 		$files = array();
 
 		foreach ( $iterator as $file ) {
+			/** @var \SplFileInfo $file */
 			if ( $file->isFile() && 'php' === $file->getExtension() ) {
 				$files[] = str_replace( '\\', '/', substr( $file->getPathname(), strlen( $this->target_dir ) + 1 ) );
 			}

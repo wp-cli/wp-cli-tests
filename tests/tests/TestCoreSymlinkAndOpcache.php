@@ -659,6 +659,7 @@ class TestCoreSymlinkAndOpcache extends TestCase {
 		// Must not blanket-blacklist the entire temp directory or the shared core download cache.
 		$this->assertNotContains( "{$this->temp_dir}/", $entries );
 		foreach ( $entries as $entry ) {
+			$this->assertNotSame( '', $entry );
 			$this->assertStringStartsNotWith(
 				$entry,
 				"{$this->temp_dir}/wp-cli-test-core-download-cache-6.8/wp-includes/functions.php"

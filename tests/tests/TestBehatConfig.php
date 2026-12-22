@@ -80,19 +80,29 @@ class TestBehatConfig extends TestCase {
 			],
 			$config['formatters']
 		);
+		$this->assertIsArray( $config['suites'] );
+		$this->assertIsArray( $config['suites']['default'] );
+		$this->assertIsArray( $config['suites']['default']['settings'] );
 		$this->assertSame( [ 'FeatureContext' ], $config['suites']['default']['settings']['contexts'] );
 	}
 
 	public function test_lists_are_replaced_as_a_whole(): void {
 		$config = $this->convert( '{"suites":{"default":{"paths":["features/smoke"]}}}' );
+		$this->assertIsArray( $config['suites'] );
+		$this->assertIsArray( $config['suites']['default'] );
+		$this->assertIsArray( $config['suites']['default']['settings'] );
 		$this->assertSame( [ 'features/smoke' ], $config['suites']['default']['settings']['paths'] );
 
 		$config = $this->convert( '{"suites":{"default":{"paths":[]}}}' );
+		$this->assertIsArray( $config['suites'] );
+		$this->assertIsArray( $config['suites']['default'] );
+		$this->assertIsArray( $config['suites']['default']['settings'] );
 		$this->assertSame( [], $config['suites']['default']['settings']['paths'] );
 	}
 
 	public function test_both_forms_of_suite_settings_are_reconciled(): void {
 		$config = $this->convert( '{"suites":{"default":{"settings":{"paths":["features/smoke"]}}}}' );
+		$this->assertIsArray( $config['suites'] );
 
 		$this->assertSame(
 			[

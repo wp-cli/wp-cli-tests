@@ -168,6 +168,7 @@ final class StepChecker {
 			} elseif ( is_dir( $path ) ) {
 				$iterator = new \RecursiveIteratorIterator( new \RecursiveDirectoryIterator( $path, \FilesystemIterator::SKIP_DOTS ) );
 				foreach ( $iterator as $file ) {
+					/** @var \SplFileInfo $file */
 					if ( '.feature' === substr( $file->getFilename(), -8 ) ) {
 						$files[ $file->getPathname() ] = null;
 					}
@@ -299,8 +300,9 @@ final class StepChecker {
 		// The background of a rule only applies to the scenarios of that rule.
 		$backgrounds = [];
 		foreach ( $selected as $filtered ) {
+			$get_scenarios = [ $filtered, 'getScenarios' ];
 			// Newer versions of behat/gherkin deprecate getScenarios() for this.
-			$children = is_callable( [ $filtered, 'getExecutableChildren' ] ) ? $filtered->getExecutableChildren() : call_user_func( [ $filtered, 'getScenarios' ] );
+			$children = is_callable( [ $filtered, 'getExecutableChildren' ] ) ? $filtered->getExecutableChildren() : call_user_func( $get_scenarios );
 			foreach ( $children as $child ) {
 				if ( $child instanceof ScenarioInterface ) {
 					$scenarios[] = $child;
@@ -322,7 +324,8 @@ final class StepChecker {
 			return [];
 		}
 
-		$steps = $feature->hasBackground() ? $feature->getBackground()->getSteps() : [];
+		$feature_background = $feature->getBackground();
+		$steps              = null !== $feature_background ? $feature_background->getSteps() : [];
 		foreach ( $backgrounds as $background ) {
 			$steps = array_merge( $steps, $background->getSteps() );
 		}

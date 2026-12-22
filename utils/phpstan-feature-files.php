@@ -364,6 +364,7 @@ function read_manifest( $target_dir ) {
 
 	$manifest['skipped'] = isset( $manifest['skipped'] ) && is_array( $manifest['skipped'] ) ? $manifest['skipped'] : [];
 
+	/** @var array{source_dir: string, blocks: array<string, string>, skipped: array<int, array{file: string, line: int, reason: string}>} $manifest */
 	return $manifest;
 }
 
@@ -401,7 +402,9 @@ function map_errors( array $blocks, $target_dir, array $results ) {
 	foreach ( $results as $result ) {
 		if ( isset( $result['errors'] ) && is_array( $result['errors'] ) ) {
 			foreach ( $result['errors'] as $error ) {
-				$generic[] = (string) $error;
+				if ( is_scalar( $error ) ) {
+					$generic[] = (string) $error;
+				}
 			}
 		}
 
@@ -430,7 +433,7 @@ function map_errors( array $blocks, $target_dir, array $results ) {
 				$errors[ $feature ] = [];
 			}
 
-			if ( ! isset( $file['messages'] ) || ! is_array( $file['messages'] ) ) {
+			if ( ! is_array( $file ) || ! isset( $file['messages'] ) || ! is_array( $file['messages'] ) ) {
 				continue;
 			}
 
@@ -440,9 +443,9 @@ function map_errors( array $blocks, $target_dir, array $results ) {
 				}
 
 				$errors[ $feature ][] = [
-					'line'       => isset( $message['line'] ) ? (int) $message['line'] : 0,
-					'message'    => isset( $message['message'] ) ? (string) $message['message'] : '',
-					'identifier' => isset( $message['identifier'] ) ? (string) $message['identifier'] : '',
+					'line'       => isset( $message['line'] ) && is_scalar( $message['line'] ) ? (int) $message['line'] : 0,
+					'message'    => isset( $message['message'] ) && is_scalar( $message['message'] ) ? (string) $message['message'] : '',
+					'identifier' => isset( $message['identifier'] ) && is_scalar( $message['identifier'] ) ? (string) $message['identifier'] : '',
 				];
 			}
 		}

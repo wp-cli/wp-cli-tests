@@ -128,7 +128,7 @@ trait Support {
 
 		// Strip ANSI color codes before comparing strings.
 		if ( ! $strictly ) {
-			$output = preg_replace( '/\e[[][A-Za-z0-9];?[0-9]*m?/', '', $output );
+			$output = (string) preg_replace( '/\e[[][A-Za-z0-9];?[0-9]*m?/', '', $output );
 		}
 
 		switch ( $action ) {
@@ -181,9 +181,9 @@ trait Support {
 	}
 
 	/**
-	 * @param array<int, mixed> $expected_rows
-	 * @param array<int, mixed> $actual_rows
-	 * @param string $output
+	 * @param array<int, string> $expected_rows
+	 * @param array<int, string> $actual_rows
+	 * @param string             $output
 	 * @throws Exception
 	 */
 	protected function compare_tables( $expected_rows, $actual_rows, $output ): void {
@@ -217,13 +217,13 @@ trait Support {
 			return false;
 		}
 
-		if ( is_object( $expected ) ) {
+		if ( is_object( $expected ) && is_object( $actual ) ) {
 			foreach ( get_object_vars( $expected ) as $name => $value ) {
 				if ( ! $this->compare_contents( $value, $actual->$name ) ) {
 					return false;
 				}
 			}
-		} elseif ( is_array( $expected ) ) {
+		} elseif ( is_array( $expected ) && is_array( $actual ) ) {
 			foreach ( $expected as $key => $value ) {
 				if ( ! $this->compare_contents( $value, $actual[ $key ] ) ) {
 					return false;
@@ -295,12 +295,12 @@ trait Support {
 			explode( "\n", $actual_csv )
 		);
 
-		if ( empty( $actual_csv ) ) {
+		if ( empty( $actual_csv ) || empty( $expected_csv ) ) {
 			return false;
 		}
 
 		/**
-		 * @var array<array<string>> $actual_csv
+		 * @var non-empty-array<array<string>> $actual_csv
 		 */
 
 		// Each sample must have headers.
@@ -310,19 +310,20 @@ trait Support {
 		// Each expected_csv must exist somewhere in actual_csv in the proper column.
 		$expected_result = 0;
 		foreach ( $expected_csv as $expected_row ) {
+			if ( count( $expected_headers ) !== count( $expected_row ) ) {
+				continue;
+			}
+
+			/** @var array<string, string> $expected_row */
 			$expected_row = array_combine( $expected_headers, $expected_row );
 			foreach ( $actual_csv as $actual_row ) {
 				if ( count( $actual_headers ) !== count( $actual_row ) ) {
 					continue;
 				}
 
-				$actual_row = array_intersect_key(
-					array_combine(
-						$actual_headers,
-						$actual_row
-					),
-					$expected_row
-				);
+				/** @var array<string, string> $combined_actual_row */
+				$combined_actual_row = array_combine( $actual_headers, $actual_row );
+				$actual_row          = array_intersect_key( $combined_actual_row, $expected_row );
 
 				if ( $actual_row === $expected_row ) {
 					++$expected_result;

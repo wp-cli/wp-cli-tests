@@ -58,6 +58,7 @@ if ( ! function_exists( 'wp_cli_tests_coverage_discover_project_files' ) ) {
 						new RecursiveDirectoryIterator( $item->getPathname(), RecursiveDirectoryIterator::SKIP_DOTS )
 					) as $file
 				) {
+					/** @var SplFileInfo $file */
 					if ( $file->isFile() && 'php' === $file->getExtension() ) {
 						$resolved = realpath( $file->getPathname() );
 						if ( false !== $resolved ) {
@@ -292,7 +293,9 @@ if ( $use_raw ) {
 				return;
 			}
 
-			wp_cli_tests_coverage_append_raw_record( $raw_file, is_array( $collected ) ? $collected : [] );
+			/** @var array<string, array<int, int>> $collected_map */
+			$collected_map = is_array( $collected ) ? $collected : [];
+			wp_cli_tests_coverage_append_raw_record( $raw_file, $collected_map );
 		}
 	);
 
