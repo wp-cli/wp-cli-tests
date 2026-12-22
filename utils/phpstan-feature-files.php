@@ -556,7 +556,7 @@ if ( ! function_exists( 'token_get_all' ) ) {
 	exit( 1 );
 }
 
-$wp_cli_tests_args   = array_slice( $argv ?? [], 1 );
+$wp_cli_tests_args   = array_slice( $argv, 1 );
 $wp_cli_tests_action = array_shift( $wp_cli_tests_args );
 
 if ( 'extract' === $wp_cli_tests_action && 2 === count( $wp_cli_tests_args ) ) {
