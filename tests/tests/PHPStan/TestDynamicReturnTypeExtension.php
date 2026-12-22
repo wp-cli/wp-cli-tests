@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace WP_CLI\Tests\Tests\PHPStan;
 
+use PHPStan\Type\Constant\ConstantArrayType;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 class TestDynamicReturnTypeExtension extends \PHPStan\Testing\TypeInferenceTestCase {
@@ -15,6 +16,10 @@ class TestDynamicReturnTypeExtension extends \PHPStan\Testing\TypeInferenceTestC
 		// Path to a file with actual asserts of expected types:
 		yield from self::gatherAssertTypes( dirname( __DIR__, 2 ) . '/data/parse_url.php' );
 		yield from self::gatherAssertTypes( dirname( __DIR__, 2 ) . '/data/get_flag_value.php' );
+		// @phpstan-ignore function.alreadyNarrowedType (PHPStan 1.x does not track unsealed array shapes.)
+		if ( method_exists( ConstantArrayType::class, 'isSealed' ) ) {
+			yield from self::gatherAssertTypes( dirname( __DIR__, 2 ) . '/data/get_flag_value_unsealed.php' );
+		}
 		yield from self::gatherAssertTypes( dirname( __DIR__, 2 ) . '/data/runcommand.php' );
 		yield from self::gatherAssertTypes( dirname( __DIR__, 2 ) . '/data/do_hook.php' );
 		yield from self::gatherAssertTypes( dirname( __DIR__, 2 ) . '/data/get_config.php' );

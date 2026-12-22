@@ -71,3 +71,19 @@ function test_shape_with_optional_keys( array $assoc_args ): void {
 	assertType( 'bool', get_flag_value( $assoc_args, 'baz', 123 ) );
 	assertType( '123|string', get_flag_value( $assoc_args, 'qux', 123 ) );
 }
+
+/**
+ * @param array<string, string>           $string_args
+ * @param array{foo: null}                $null_args
+ * @param array{foo: 'a'}|array{bar: 'b'} $union_args
+ */
+function test_general_and_merged_arrays( array $string_args, array $null_args, array $union_args, array $untyped_args, string $dynamic_key ): void {
+	$merged = array_merge( [ 'count' => 100 ], $untyped_args );
+	assertType( 'mixed', get_flag_value( $merged, 'format', 'progress' ) );
+
+	assertType( 'string|null', get_flag_value( $string_args, 'format' ) );
+	assertType( 'string|false', get_flag_value( $string_args, $dynamic_key, false ) );
+	assertType( '123', get_flag_value( $null_args, 'foo', 123 ) );
+	assertType( '123', get_flag_value( [], $dynamic_key, 123 ) );
+	assertType( "'a'|null", get_flag_value( $union_args, 'foo' ) );
+}

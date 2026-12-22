@@ -28,4 +28,4 @@ parameters:
     - WP_DEBUG_LOG
     - WP_DEBUG_DISPLAY
   strictRules:
-    strictCalls: true
+    strictFunctionCalls: true

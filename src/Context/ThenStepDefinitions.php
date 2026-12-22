@@ -294,7 +294,9 @@ trait ThenStepDefinitions {
 			foreach ( $row as &$value ) {
 				$value = $this->replace_variables( $value );
 			}
+			unset( $value );
 		}
+		unset( $row );
 
 		if ( ! $this->check_that_csv_string_contains_values( $output, $expected_rows ) ) {
 			$message = (string) $this->result;
