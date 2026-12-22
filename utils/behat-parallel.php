@@ -1947,8 +1947,11 @@ function wp_cli_tests_docker_db_options( $image ) {
 	// Throwaway databases do not need to wait for their writes to reach the disk.
 	$options = '--innodb-flush-log-at-trx-commit=0 --sync-binlog=0';
 
-	if ( preg_match( '/^mysql:(\d+)\.(\d+)/', $image, $matches ) && (int) $matches[1] >= 8 ) {
-		$options .= version_compare( "{$matches[1]}.{$matches[2]}", '8.4', '>=' )
+	// MySQL 8.0-8.3 use default_authentication_plugin, and 8.4 requires loading
+	// mysql_native_password explicitly. MySQL 9.0 removed mysql_native_password
+	// altogether and uses caching_sha2_password by default.
+	if ( preg_match( '/^mysql:(\d+)\.(\d+)/', $image, $matches ) && 8 === (int) $matches[1] ) {
+		$options .= (int) $matches[2] >= 4
 			? ' --mysql-native-password=ON --authentication-policy=mysql_native_password'
 			: ' --default-authentication-plugin=mysql_native_password';
 	}
@@ -2404,8 +2407,15 @@ function wp_cli_tests_docker_worker_command( $name, $php_image, $db_image, array
 	}
 
 	$inner = 'mkdir -p "$HOME"'
-		// Wait for the database server, which takes a few seconds to start, before preparing it.
-		. ( null !== $db_image ? ' && for i in $(seq 1 60); do mysql -h127.0.0.1 -P3306 --protocol=tcp -uroot -proot -e "SELECT 1" > /dev/null 2>&1 && break; sleep 1; done && ' . $bin . '/install-package-tests > /dev/null' : '' )
+		// The worker image ships MariaDB's client; 11.4+ requires TLS while
+		// ssl-verify-server-cert is enabled, which fails against servers without
+		// TLS (such as mariadb:10.11). Writing ~/.my.cnf covers the readiness
+		// check, install-package-tests, and run-behat-tests, which invoke
+		// /usr/bin/mysql directly rather than the /usr/local/bin/mariadb wrapper.
+		// FeatureContext sets a separate HOME for spawned wp processes.
+		. ( null !== $db_image ? ' && printf "[client]\nskip-ssl-verify-server-cert\n" > "$HOME/.my.cnf" && chmod 600 "$HOME/.my.cnf"'
+			// Wait for the database server, which takes a few seconds to start, before preparing it.
+			. ' && for i in $(seq 1 60); do mysql -h127.0.0.1 -P3306 --protocol=tcp -uroot -proot -e "SELECT 1" > /dev/null 2>&1 && break; sleep 1; done && ' . $bin . '/install-package-tests > /dev/null' : '' )
 		. ' && ' . $run_cmd;
 
 	return $command . ' ' . escapeshellarg( $php_image ) . ' sh -c ' . escapeshellarg( $inner );

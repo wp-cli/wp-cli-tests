@@ -3592,7 +3592,13 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 
 			if ( 'sqlite' !== self::$db_type ) {
 				$ssl_flag = 'mariadb' === self::$db_type ? ' --skip-ssl-verify-server-cert' : '';
-				self::run_sql( self::$mysql_binary . ' --no-defaults' . $ssl_flag, [ 'execute' => "source {$install_cache_path}.sql" ], true /*add_database*/ );
+				// Redirect via STDIN rather than `--execute="source ..."`, because
+				// MySQL 9.x disables local client commands (`--commands=OFF`) in
+				// non-interactive mode.
+				self::run_sql(
+					self::$mysql_binary . ' --no-defaults' . $ssl_flag . ' < ' . escapeshellarg( "{$install_cache_path}.sql" ),
+					[ 'database' => self::$db_settings['dbname'] ]
+				);
 			}
 		} else {
 			$this->proc( 'wp core install', $install_args, $subdir )->run_check();
@@ -3608,11 +3614,17 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 				$mysqldump_binary          = Utils\get_sql_dump_command();
 				$mysqldump_binary          = Utils\force_env_on_nix_systems( $mysqldump_binary );
 				$help_output               = shell_exec( "{$mysqldump_binary} --help" );
-				$support_column_statistics = ( null !== $help_output && false !== strpos( $help_output, 'column-statistics' ) );
+				$support_column_statistics = ( is_string( $help_output ) && false !== strpos( $help_output, 'column-statistics' ) );
+				$support_set_gtid_purged   = ( is_string( $help_output ) && false !== strpos( $help_output, 'set-gtid-purged' ) );
 				$ssl_flag                  = 'mariadb' === self::$db_type ? ' --skip-ssl-verify-server-cert' : '';
 				$command                   = "{$mysqldump_binary} --no-defaults{$ssl_flag} --no-tablespaces";
 				if ( $support_column_statistics ) {
 					$command .= ' --skip-column-statistics';
+				}
+				// MySQL 9.5+ enables gtid_mode=ON by default; omit GTID_PURGED so
+				// the unprivileged test user can restore the cached dump.
+				if ( $support_set_gtid_purged ) {
+					$command .= ' --set-gtid-purged=OFF';
 				}
 				self::run_sql( $command, [ 'result-file' => "{$install_cache_path}.sql" ], true /*add_database*/ );
 			}
