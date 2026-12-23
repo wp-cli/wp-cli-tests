@@ -167,7 +167,13 @@ trait WhenStepDefinitions {
 			throw new Exception( 'No previous command.' );
 		}
 
-		$proc         = Process::create( $this->result->command, $this->result->cwd, $this->result->env );
+		$command = $this->result->command;
+		$env     = $this->result->env;
+		if ( null !== $env ) {
+			list( $command, $env ) = $this->apply_wp_cli_require( $command, $env );
+		}
+
+		$proc         = Process::create( $command, $this->result->cwd, $env );
 		$this->result = $this->wpcli_tests_invoke_proc( $proc, $mode );
 		list( $this->result->stdout, $this->email_sends ) = $this->wpcli_tests_capture_email_sends( $this->result->stdout );
 	}

@@ -198,24 +198,13 @@ trait GivenStepDefinitions {
 			$this->create_run_dir();
 		}
 
-		$config_file = $this->variables['RUN_DIR'] . '/wp-cli.yml';
-		$mock_file   = $this->variables['RUN_DIR'] . '/mock-requests.php';
-		$data_file   = $this->variables['RUN_DIR'] . '/mock-requests-data.php';
-		$dir         = dirname( $config_file );
+		$mock_file = $this->variables['RUN_DIR'] . '/mock-requests.php';
+		$data_file = $this->variables['RUN_DIR'] . '/mock-requests-data.php';
+		$dir       = dirname( $mock_file );
 
 		if ( ! file_exists( $dir ) ) {
 			mkdir( $dir, 0777, true /*recursive*/ );
 		}
-
-		$config_file_contents = <<<'FILE'
-require:
-    - mock-requests.php
-FILE;
-
-		file_put_contents(
-			$config_file,
-			$config_file_contents
-		);
 
 		$this->mocked_requests[ $url_or_pattern ] = (string) $content;
 

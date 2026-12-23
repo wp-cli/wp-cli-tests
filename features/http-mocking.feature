@@ -136,3 +136,156 @@ Feature: HTTP request mocking
       """
       Mocked file contents on disk!
       """
+
+  Scenario: Mock HTTP request preserves existing wp-cli.yml and works from a subdirectory
+    Given an empty directory
+    And an empty subdir directory
+    And a custom.php file:
+      """
+      <?php
+      WP_CLI::line( 'custom-loaded' );
+      """
+    And a wp-cli.yml file:
+      """
+      require:
+        - custom.php
+      """
+    And that HTTP requests to https://example.com/preserved will respond with:
+      """
+      HTTP/1.1 200 OK
+      Content-Type: text/plain
+
+      preserved-body
+      """
+    Then the wp-cli.yml file should contain:
+      """
+      custom.php
+      """
+    And the wp-cli.yml file should not contain:
+      """
+      mock-requests.php
+      """
+
+    When I run `wp eval "echo WP_CLI\Utils\http_request( 'GET', 'https://example.com/preserved' )->body;" --skip-wordpress` from 'subdir'
+    Then STDOUT should contain:
+      """
+      custom-loaded
+      """
+    And STDOUT should contain:
+      """
+      preserved-body
+      """
+
+    Given a wp-cli.yml file:
+      """
+      require:
+        - mock-requests.php
+        - custom.php
+      """
+    When I run `wp eval "echo WP_CLI\Utils\http_request( 'GET', 'https://example.com/preserved' )->body;" --skip-wordpress`
+    Then STDOUT should contain:
+      """
+      custom-loaded
+      """
+    And STDOUT should contain:
+      """
+      preserved-body
+      """
+
+  @skip-windows
+  Scenario: Mock HTTP request works on protected commands and merges inline WP_CLI_REQUIRE
+    Given an empty directory
+    And a probe.php file:
+      """
+      <?php
+      ( static function () {
+          /** @var \WpOrg\Requests\Response $response */
+          $response = WP_CLI\Utils\http_request( 'GET', 'https://example.com/protected-mock' );
+          WP_CLI::line( 'probe:' . $response->body );
+      } )();
+      """
+    When I try `wp cli info --debug=bootstrap`
+    Then the return code should be 0
+    And STDERR should not contain:
+      """
+      mock-requests.php
+      """
+
+    Given that HTTP requests to https://example.com/protected-mock will respond with:
+      """
+      HTTP/1.1 200 OK
+      Content-Type: text/plain
+
+      protected-body
+      """
+
+    When I try the previous command again
+    Then the return code should be 0
+    And STDERR should contain:
+      """
+      mock-requests.php
+      """
+
+    When I try `WP_CLI_REQUIRE=probe.php wp cli info`
+    Then the return code should be 0
+    And STDOUT should contain:
+      """
+      probe:protected-body
+      """
+    And STDOUT should contain:
+      """
+      WP-CLI version:
+      """
+
+    When I try `FOO= WP_CLI_REQUIRE="probe.php" wp cli info`
+    Then the return code should be 0
+    And STDOUT should contain:
+      """
+      probe:protected-body
+      """
+
+    When I run `rm mock-requests.php`
+    And I try `wp cli info --debug=bootstrap`
+    Then the return code should be 0
+    And STDERR should not contain:
+      """
+      mock-requests.php
+      """
+
+  @require-windows
+  Scenario: Mock HTTP request works on protected commands and merges inline WP_CLI_REQUIRE on Windows
+    Given an empty directory
+    And a probe.php file:
+      """
+      <?php
+      ( static function () {
+          /** @var \WpOrg\Requests\Response $response */
+          $response = WP_CLI\Utils\http_request( 'GET', 'https://example.com/protected-mock' );
+          WP_CLI::line( 'probe:' . $response->body );
+      } )();
+      """
+    And that HTTP requests to https://example.com/protected-mock will respond with:
+      """
+      HTTP/1.1 200 OK
+      Content-Type: text/plain
+
+      protected-body
+      """
+
+    When I try `set WP_CLI_REQUIRE=probe.php&& wp cli info`
+    Then the return code should be 0
+    And STDOUT should contain:
+      """
+      probe:protected-body
+      """
+    And STDOUT should contain:
+      """
+      WP-CLI version:
+      """
+
+    When I try `WP_CLI_REQUIRE=probe.php wp cli info`
+    Then the return code should be 0
+    And STDOUT should contain:
+      """
+      probe:protected-body
+      """
