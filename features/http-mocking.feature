@@ -204,7 +204,14 @@ Feature: HTTP request mocking
           WP_CLI::line( 'probe:' . $response->body );
       } )();
       """
-    And that HTTP requests to https://example.com/protected-mock will respond with:
+    When I try `wp cli info --debug=bootstrap`
+    Then the return code should be 0
+    And STDERR should not contain:
+      """
+      mock-requests.php
+      """
+
+    Given that HTTP requests to https://example.com/protected-mock will respond with:
       """
       HTTP/1.1 200 OK
       Content-Type: text/plain
@@ -212,7 +219,7 @@ Feature: HTTP request mocking
       protected-body
       """
 
-    When I try `wp cli info --debug=bootstrap`
+    When I try the previous command again
     Then the return code should be 0
     And STDERR should contain:
       """
@@ -235,6 +242,14 @@ Feature: HTTP request mocking
     And STDOUT should contain:
       """
       probe:protected-body
+      """
+
+    When I run `rm mock-requests.php`
+    And I try `wp cli info --debug=bootstrap`
+    Then the return code should be 0
+    And STDERR should not contain:
+      """
+      mock-requests.php
       """
 
   @require-windows

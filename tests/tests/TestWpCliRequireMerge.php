@@ -67,6 +67,10 @@ class TestWpCliRequireMerge extends TestCase {
 			'unix non-leading after echo'  => [ 'echo WP_CLI_REQUIRE=foo.php wp', '/cov.php', false, 'echo WP_CLI_REQUIRE=foo.php wp' ],
 			'unix different var name'      => [ 'MY_WP_CLI_REQUIRE=foo.php wp cli info', '/cov.php', false, 'MY_WP_CLI_REQUIRE=foo.php wp cli info' ],
 			'unix unclosed quote'          => [ 'WP_CLI_REQUIRE="unclosed wp cli info', '/cov.php', false, 'WP_CLI_REQUIRE="unclosed wp cli info' ],
+			'unix cmd subst in prior var'  => [ 'FOO=$(echo WP_CLI_REQUIRE=probe.php) wp cli info', '/cov.php', false, 'FOO=$(echo WP_CLI_REQUIRE=probe.php) wp cli info' ],
+			'unix backtick in prior var'   => [ 'FOO=`echo WP_CLI_REQUIRE=probe.php` wp cli info', '/cov.php', false, 'FOO=`echo WP_CLI_REQUIRE=probe.php` wp cli info' ],
+			'unix cmd subst in value'      => [ 'WP_CLI_REQUIRE=$(echo probe.php) wp cli info', '/cov.php', false, 'WP_CLI_REQUIRE=$(echo probe.php) wp cli info' ],
+			'unix quoted cmd subst'        => [ 'WP_CLI_REQUIRE="$(echo probe.php)" wp cli info', '/cov.php', false, "WP_CLI_REQUIRE='/cov.php,'\"\$(echo probe.php)\" wp cli info" ],
 			'unix standalone assignment'   => [ 'WP_CLI_REQUIRE=a.php', '/cov.php', false, 'WP_CLI_REQUIRE=a.php' ],
 			'unix assignment before semi'  => [ 'WP_CLI_REQUIRE=a.php ; wp cli info', '/cov.php', false, 'WP_CLI_REQUIRE=a.php ; wp cli info' ],
 			'unix already present'         => [ 'WP_CLI_REQUIRE=/cov.php,env.php wp cli info', '/cov.php', false, 'WP_CLI_REQUIRE=/cov.php,env.php wp cli info' ],
@@ -152,7 +156,13 @@ class TestWpCliRequireMerge extends TestCase {
 				$cmd
 			);
 
-			unlink( $mock_file );
+			// Delete in a child process so PHP's stat cache is not cleared by unlink().
+			$delete = Process::create(
+				escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( 'unlink($argv[1]);' ) . ' ' . escapeshellarg( $mock_file ),
+				null,
+				null
+			)->run();
+			$this->assertSame( 0, $delete->return_code );
 
 			list( , $env_without_mock ) = $this->apply_require(
 				$context,

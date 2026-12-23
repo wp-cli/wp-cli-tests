@@ -2686,6 +2686,7 @@ PHP;
 	private function apply_wp_cli_require( string $command, array $env ): array {
 		if ( [] !== $this->mocked_requests && isset( $this->variables['RUN_DIR'] ) ) {
 			$mock_file = $this->variables['RUN_DIR'] . '/mock-requests.php';
+			clearstatcache( true, $mock_file );
 			if ( is_file( $mock_file ) ) {
 				$env['WP_CLI_REQUIRE'] = self::merge_wp_cli_require_values(
 					$env['WP_CLI_REQUIRE'] ?? '',
@@ -2763,8 +2764,9 @@ PHP;
 			return $command;
 		}
 
-		// Match only leading POSIX `VAR=val` prefixes; greedy `*` targets the last (effective) assignment.
-		$val     = '(?:"(?:\\\\.|[^"\\\\])*+"|\'[^\']*+\'|\\\\.|[^\\s;&|"\'\\\\]++)*+';
+		// Match only leading POSIX `VAR=val` prefixes (leaving unquoted command substitutions untouched);
+		// greedy `*` targets the last (effective) assignment.
+		$val     = '(?:"(?:\\\\.|[^"\\\\])*+"|\'[^\']*+\'|\\\\.|[^\\s;&|"\'\\\\()`]++)*+';
 		$pattern = '/^([ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=' . $val . '[ \t]+)*)WP_CLI_REQUIRE=(' . $val . ')(?=[ \t]+[^\s;&|])/';
 		if ( 1 !== preg_match( $pattern, $command, $matches ) ) {
 			return $command;
