@@ -461,7 +461,7 @@ Feature: Test that WP-CLI Behat steps work as expected
 
       Mock response
       """
-    Then the wp-cli.yml file should exist
+    Then the wp-cli.yml file should not exist
     And the mock-requests.php file should exist
     And the mock-requests-data.php file should exist
 

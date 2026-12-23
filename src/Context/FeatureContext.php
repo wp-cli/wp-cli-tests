@@ -985,8 +985,7 @@ class FeatureContext implements Context, LegacyAnnotations {
 			}
 
 			$current               = getenv( 'WP_CLI_REQUIRE' );
-			$updated               = $current ? "{$current},{$coverage_require_file}" : $coverage_require_file;
-			$env['WP_CLI_REQUIRE'] = $updated;
+			$env['WP_CLI_REQUIRE'] = self::merge_wp_cli_require_values( false !== $current ? $current : '', $coverage_require_file );
 
 			$coverage_id = self::get_coverage_id();
 			if ( '' !== $coverage_id ) {
@@ -2637,6 +2636,8 @@ PHP;
 
 		$env['WP_CLI_TEST_DBTYPE'] = self::$db_type;
 
+		list( $command, $env ) = $this->apply_wp_cli_require( $command, $env );
+
 		if ( isset( $this->variables['RUN_DIR'] ) ) {
 			$cwd = "{$this->variables['RUN_DIR']}/{$path}";
 		} else {
@@ -2644,6 +2645,180 @@ PHP;
 		}
 
 		return Process::create( $command, $cwd, $env );
+	}
+
+	/**
+	 * Merge two comma-separated `WP_CLI_REQUIRE` values, preserving order and dropping empty or duplicate entries.
+	 *
+	 * @param string $existing Existing comma-separated list of file paths.
+	 * @param string $addition Additional comma-separated list of file paths.
+	 * @return string Merged comma-separated list of file paths.
+	 */
+	private static function merge_wp_cli_require_values( string $existing, string $addition ): string {
+		$items = array_merge(
+			array_map( 'trim', explode( ',', $existing ) ),
+			array_map( 'trim', explode( ',', $addition ) )
+		);
+
+		$items = array_filter(
+			$items,
+			static function ( string $item ): bool {
+				return '' !== $item;
+			}
+		);
+
+		return implode( ',', array_unique( $items ) );
+	}
+
+	/**
+	 * Inject the scenario's HTTP mock script into `WP_CLI_REQUIRE` and merge `WP_CLI_REQUIRE`
+	 * into any leading inline `WP_CLI_REQUIRE` assignment on the command.
+	 *
+	 * Loading `mock-requests.php` through `WP_CLI_REQUIRE` instead of `wp-cli.yml` keeps it
+	 * active for protected commands (such as `wp package` and `wp cli info`) and avoids
+	 * overwriting a scenario's own `wp-cli.yml`. Merging inline assignments prevents them
+	 * from dropping runner-injected files such as `generate-coverage.php` or `mock-requests.php`.
+	 *
+	 * @param string                $command Command to execute.
+	 * @param array<string, string> $env     Environment variables for the child process.
+	 * @return array{0: string, 1: array<string, string>} Updated command and environment.
+	 */
+	private function apply_wp_cli_require( string $command, array $env ): array {
+		if ( [] !== $this->mocked_requests && isset( $this->variables['RUN_DIR'] ) ) {
+			$mock_file = $this->variables['RUN_DIR'] . '/mock-requests.php';
+			if ( is_file( $mock_file ) ) {
+				$env['WP_CLI_REQUIRE'] = self::merge_wp_cli_require_values(
+					$env['WP_CLI_REQUIRE'] ?? '',
+					$mock_file
+				);
+			}
+		}
+
+		if ( isset( $env['WP_CLI_REQUIRE'] ) && '' !== $env['WP_CLI_REQUIRE'] ) {
+			$command = self::merge_inline_wp_cli_require( $command, $env['WP_CLI_REQUIRE'] );
+		}
+
+		return [ $command, $env ];
+	}
+
+	/**
+	 * Merge an environment-level `WP_CLI_REQUIRE` value into a leading inline `WP_CLI_REQUIRE`
+	 * assignment in a shell command so runner-required files are not overwritten.
+	 *
+	 * @param string    $command     Command to execute.
+	 * @param string    $env_require Comma-separated `WP_CLI_REQUIRE` value from the environment.
+	 * @param bool|null $is_windows  Optional override for Windows command syntax, used by tests.
+	 * @return string Updated command.
+	 */
+	private static function merge_inline_wp_cli_require( string $command, string $env_require, ?bool $is_windows = null ): string {
+		$env_require = self::merge_wp_cli_require_values( $env_require, '' );
+		if ( '' === $env_require || false !== strpos( $env_require, "\0" ) ) {
+			return $command;
+		}
+
+		$is_windows = null !== $is_windows ? $is_windows : Utils\is_windows();
+		$env_items  = explode( ',', $env_require );
+
+		if ( $is_windows ) {
+			if ( false !== strpbrk( $env_require, "\"\r\n" ) ) {
+				return $command;
+			}
+
+			// Match Unix-style `VAR=val ` prefixes parsed by WP_CLI\Utils\_proc_open_compat_win_env().
+			$win_val        = '(?:"[^"]*"|[^ ]*)';
+			$win_env_prefix = '(?:[A-Za-z_][A-Za-z0-9_]*=' . $win_val . ' )*';
+			$win_pattern    = '/^(' . $win_env_prefix . ')WP_CLI_REQUIRE=(' . $win_val . ')(?= +\S)/';
+			if ( 1 === preg_match( $win_pattern, $command, $matches ) ) {
+				$raw      = $matches[2];
+				$unquoted = ( strlen( $raw ) >= 2 && 0 === strpos( $raw, '"' ) && '"' === substr( $raw, -1 ) )
+					? ( strlen( $raw ) > 2 ? substr( $raw, 1, -1 ) : '' )
+					: $raw;
+				if ( false === strpos( $unquoted, '"' ) ) {
+					$normalized = self::merge_wp_cli_require_values( $unquoted, '' );
+					if ( '' === $normalized || [] !== array_diff( $env_items, explode( ',', $normalized ) ) ) {
+						$merged  = self::merge_wp_cli_require_values( $env_require, $unquoted );
+						$command = $matches[1] . 'WP_CLI_REQUIRE="' . $merged . '"' . substr( $command, strlen( $matches[0] ) );
+					}
+				}
+			}
+
+			// Match leading cmd.exe `set` chains such as `set WP_CLI_REQUIRE=env.php&& wp ...`.
+			if ( false !== strpos( $env_require, '%' ) ) {
+				return $command;
+			}
+
+			$set_item    = 'set[ \t]+(?:"[A-Za-z_][A-Za-z0-9_]*=[^"\r\n]*"|[A-Za-z_][A-Za-z0-9_]*=[^&|\r\n]*)';
+			$set_pattern = '/^(' . $win_env_prefix . '[ \t]*(?:' . $set_item . '[ \t]*&&[ \t]*)*)set[ \t]+(?:"WP_CLI_REQUIRE=([^"\r\n]*)"|WP_CLI_REQUIRE=([^&|\r\n]*?))(?=[ \t]*&&[ \t]*\S)/i';
+			if ( 1 === preg_match( $set_pattern, $command, $matches ) ) {
+				$raw = $matches[3] ?? $matches[2] ?? '';
+				if ( false === stripos( $raw, '%WP_CLI_REQUIRE%' ) && false === strpos( $raw, '"' ) ) {
+					$normalized = self::merge_wp_cli_require_values( $raw, '' );
+					if ( '' === $normalized || [] !== array_diff( $env_items, explode( ',', $normalized ) ) ) {
+						$merged  = self::merge_wp_cli_require_values( $env_require, $raw );
+						$command = $matches[1] . 'set "WP_CLI_REQUIRE=' . $merged . '"' . substr( $command, strlen( $matches[0] ) );
+					}
+				}
+			}
+
+			return $command;
+		}
+
+		// Match only leading POSIX `VAR=val` prefixes; greedy `*` targets the last (effective) assignment.
+		$val     = '(?:"(?:\\\\.|[^"\\\\])*+"|\'[^\']*+\'|\\\\.|[^\\s;&|"\'\\\\]++)*+';
+		$pattern = '/^([ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=' . $val . '[ \t]+)*)WP_CLI_REQUIRE=(' . $val . ')(?=[ \t]+[^\s;&|])/';
+		if ( 1 !== preg_match( $pattern, $command, $matches ) ) {
+			return $command;
+		}
+
+		$raw        = $matches[2];
+		$is_literal = true;
+		$literal    = '';
+		$count      = preg_match_all( '/"(?:\\\\.|[^"\\\\])*+"|\'[^\']*+\'|\\\\.|[^"\'\\\\]++/', $raw, $tokens );
+		if ( false !== $count && $count > 0 ) {
+			foreach ( $tokens[0] as $token ) {
+				if ( 0 === strpos( $token, "'" ) ) {
+					$literal .= strlen( $token ) > 2 ? substr( $token, 1, -1 ) : '';
+					continue;
+				}
+				if ( 0 === strpos( $token, '\\' ) ) {
+					$literal .= substr( $token, 1 );
+					continue;
+				}
+				$is_double = 0 === strpos( $token, '"' );
+				$inner     = $is_double ? ( strlen( $token ) > 2 ? substr( $token, 1, -1 ) : '' ) : $token;
+				$unescaped = (string) preg_replace( '/\\\\./', '', $inner );
+				if ( 1 === preg_match( '/\$\{?WP_CLI_REQUIRE(?![A-Za-z0-9_])/', $unescaped ) ) {
+					return $command;
+				}
+				if ( false !== strpbrk( $unescaped, '$`' ) ) {
+					$is_literal = false;
+				} elseif ( $is_literal ) {
+					$literal .= $is_double
+						? (string) preg_replace( '/\\\\(["\\\\$`])/', '$1', $inner )
+						: $inner;
+				}
+			}
+		}
+
+		$quoted_env    = "'" . str_replace( "'", "'\\''", $env_require ) . "'";
+		$quoted_prefix = "'" . str_replace( "'", "'\\''", $env_require . ',' ) . "'";
+
+		if ( $is_literal ) {
+			$normalized = self::merge_wp_cli_require_values( $literal, '' );
+			if ( '' === $normalized ) {
+				$replacement = $quoted_env;
+			} elseif ( [] === array_diff( $env_items, explode( ',', $normalized ) ) ) {
+				return $command;
+			} else {
+				$replacement = $quoted_prefix . $raw;
+			}
+		} elseif ( 0 === strpos( $raw, $quoted_prefix ) ) {
+			return $command;
+		} else {
+			$replacement = $quoted_prefix . $raw;
+		}
+
+		return $matches[1] . 'WP_CLI_REQUIRE=' . $replacement . substr( $command, strlen( $matches[0] ) );
 	}
 
 	/**
@@ -2761,7 +2936,9 @@ echo "\n' . $marker . '" . json_encode( $wp_cli_test_saved ) . "\n";
 			$port = null;
 		}
 
-		$proc = proc_open( $cmd, $descriptors, $pipes, $this->variables['RUN_DIR'], self::get_process_env_variables() );
+		list( $cmd, $env ) = $this->apply_wp_cli_require( $cmd, self::get_process_env_variables() );
+
+		$proc = proc_open( $cmd, $descriptors, $pipes, $this->variables['RUN_DIR'], $env );
 
 		if ( ! is_resource( $proc ) ) {
 			if ( Utils\is_windows() ) {
