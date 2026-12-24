@@ -296,7 +296,10 @@ function update_feature_php( $source_dir, $target_dir ) {
 				|| ( 0 !== strpos( trim( $feature_lines[ $docstring_end ] ), '"""' ) && 0 !== strpos( trim( $feature_lines[ $docstring_end ] ), "'''" ) )
 				|| 0 === $docstring_start
 				|| ! isset( $feature_lines[ $docstring_start - 1 ] )
-				|| ! is_php_file_step( $feature_lines[ $docstring_start - 1 ] )
+				|| ! (
+					is_php_file_step( $feature_lines[ $docstring_start - 1 ] )
+					|| ( is_file_step( $feature_lines[ $docstring_start - 1 ] ) && is_php_docstring_delimiter( $feature_lines[ $docstring_start ] ) )
+				)
 			) {
 				fwrite(
 					STDERR,

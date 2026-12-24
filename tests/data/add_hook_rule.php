@@ -52,3 +52,19 @@ WP_CLI::add_hook(
 
 // Invalid: callback is not callable.
 WP_CLI::add_hook( 'before_wp_load', 'non_existent_function_12345' );
+
+// Valid: find_command_to_run_pre passes 1 arg (the command args array).
+WP_CLI::add_hook(
+	'find_command_to_run_pre',
+	static function ( $args ) {
+		// valid
+	}
+);
+
+// Invalid: find_command_to_run_pre passes only 1 arg.
+WP_CLI::add_hook(
+	'find_command_to_run_pre',
+	static function ( $args, $extra ) {
+		// invalid
+	}
+);

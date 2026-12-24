@@ -858,4 +858,49 @@ class TestPhpStanFeatureFiles extends FeatureFilesTestCase {
 		$this->assertSame( 1, $result['exit_code'] );
 		$this->assertStringContainsString( 'Could not read the manifest', $result['output'] );
 	}
+
+	public function test_extracts_blocks_with_php_docstring_media_type(): void {
+		$this->create_feature_file(
+			'shell.feature',
+			"Feature: Shell\n"
+			. "\n"
+			. "  Scenario: PHP-only session\n"
+			. "    Given a session file:\n"
+			. "      \"\"\"php\n"
+			. "      \$a = get_option( 'home' );\n"
+			. "      \"\"\"\n"
+			. "\n"
+			. "  Scenario: Mixed REPL session\n"
+			. "    Given a session file:\n"
+			. "      \"\"\"\n"
+			. "      \$a = 1;\n"
+			. "      restart\n"
+			. "      \"\"\"\n"
+			. "\n"
+			. "  Scenario: Single-quoted php fence on expectation\n"
+			. "    Then STDOUT should contain:\n"
+			. "      '''PHP\n"
+			. "      \$b = 2;\n"
+			. "      '''\n"
+		);
+
+		$result = $this->run_script( array( 'extract', 'features', 'extracted' ) );
+
+		$this->assertSame( 0, $result['exit_code'], $result['output'] );
+		$this->assertSame(
+			array(
+				'batch0/shell.feature_L18_E20.php',
+				'batch0/shell.feature_L5_E7.php',
+			),
+			$this->get_extracted_files()
+		);
+		$this->assertSame(
+			"<?php\n\n\n\n\n\$a = get_option( 'home' );\n",
+			$this->get_extracted_contents( 'batch0/shell.feature_L5_E7.php' )
+		);
+		$this->assertSame(
+			"<?php\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\$b = 2;\n",
+			$this->get_extracted_contents( 'batch0/shell.feature_L18_E20.php' )
+		);
+	}
 }

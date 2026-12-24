@@ -33,6 +33,10 @@ class TestWPCliAddHookCallbackRule extends RuleTestCase {
 					'Parameter #2 $callback of WP_CLI::add_hook() expects a valid callable, string given.',
 					54,
 				],
+				[
+					'Callback for hook "find_command_to_run_pre" expects 2 required arguments, but only 1 argument is passed by WP_CLI::do_hook().',
+					65,
+				],
 			]
 		);
 	}

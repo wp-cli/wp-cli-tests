@@ -166,9 +166,164 @@ release_cache_lock() {
 	' -- "$LOCK_PATH" "$LOCK_PID" 2>/dev/null || true
 }
 
+merge_checkstyle_report() {
+	TARGET_FILE="$1"
+	MAIN_FILE="$2"
+	FEATURE_FILE="$3"
+	FEATURE_BASE_DIR="$4"
+
+	php -r '
+		$target_file  = $argv[1];
+		$main_file    = $argv[2] ?? "";
+		$feature_file = $argv[3] ?? "";
+		$feature_dir  = isset( $argv[4] ) ? rtrim( str_replace( "\\", "/", $argv[4] ), "/" ) : "";
+
+		$has_main    = "" !== $main_file && is_file( $main_file ) && filesize( $main_file ) > 0;
+		$has_feature = "" !== $feature_file && is_file( $feature_file ) && filesize( $feature_file ) > 0;
+
+		$use_errors = libxml_use_internal_errors( true );
+		$version    = "";
+		$files      = [];
+
+		if ( $has_main ) {
+			$main_xml = simplexml_load_file( $main_file, "SimpleXMLElement", LIBXML_NONET );
+			if ( false === $main_xml ) {
+				libxml_clear_errors();
+				libxml_use_internal_errors( $use_errors );
+				exit( 1 );
+			}
+			if ( "" !== (string) ( $main_xml["version"] ?? "" ) ) {
+				$version = (string) $main_xml["version"];
+			}
+			foreach ( $main_xml->file as $file_node ) {
+				$name = (string) ( $file_node["name"] ?? "" );
+				if ( ! isset( $files[ $name ] ) ) {
+					$files[ $name ] = [];
+				}
+				foreach ( $file_node->error as $error_node ) {
+					$attrs      = [];
+					$node_attrs = $error_node->attributes();
+					if ( null !== $node_attrs ) {
+						foreach ( $node_attrs as $attr_name => $attr_value ) {
+							$attrs[ (string) $attr_name ] = (string) $attr_value;
+						}
+					}
+					$files[ $name ][] = $attrs;
+				}
+			}
+		}
+
+		if ( $has_feature ) {
+			$feature_xml = simplexml_load_file( $feature_file, "SimpleXMLElement", LIBXML_NONET );
+			if ( false === $feature_xml ) {
+				libxml_clear_errors();
+				libxml_use_internal_errors( $use_errors );
+				exit( 1 );
+			}
+			if ( "" === $version && "" !== (string) ( $feature_xml["version"] ?? "" ) ) {
+				$version = (string) $feature_xml["version"];
+			}
+
+			$feature_real = "" !== $feature_dir ? realpath( $feature_dir ) : false;
+			$feature_real = false !== $feature_real ? rtrim( str_replace( "\\", "/", $feature_real ), "/" ) : "";
+
+			foreach ( $feature_xml->file as $file_node ) {
+				$raw_name = str_replace( "\\", "/", (string) ( $file_node["name"] ?? "" ) );
+				if ( "" !== $feature_dir && 0 === strpos( $raw_name, $feature_dir . "/" ) ) {
+					$raw_name = substr( $raw_name, strlen( $feature_dir ) + 1 );
+				} elseif ( "" !== $feature_real && 0 === strpos( $raw_name, $feature_real . "/" ) ) {
+					$raw_name = substr( $raw_name, strlen( $feature_real ) + 1 );
+				}
+				$rel_name = ltrim( $raw_name, "/" );
+				$rel_name = (string) preg_replace( "/\\.feature_L[0-9]+_E[0-9]+_(HASPHP|NOPHP)\\.php$/", ".feature", $rel_name );
+				$name     = "features/" . $rel_name;
+
+				if ( ! isset( $files[ $name ] ) ) {
+					$files[ $name ] = [];
+				}
+
+				foreach ( $file_node->error as $error_node ) {
+					$attrs      = [];
+					$node_attrs = $error_node->attributes();
+					if ( null !== $node_attrs ) {
+						foreach ( $node_attrs as $attr_name => $attr_value ) {
+							$attrs[ (string) $attr_name ] = (string) $attr_value;
+						}
+					}
+					$files[ $name ][] = $attrs;
+				}
+			}
+		}
+
+		libxml_clear_errors();
+		libxml_use_internal_errors( $use_errors );
+
+		foreach ( $files as $name => &$errors ) {
+			if ( 0 === strpos( $name, "features/" ) && count( $errors ) > 1 ) {
+				usort(
+					$errors,
+					static function ( array $a, array $b ): int {
+						$line_cmp = (int) ( $a["line"] ?? 0 ) <=> (int) ( $b["line"] ?? 0 );
+						if ( 0 !== $line_cmp ) {
+							return $line_cmp;
+						}
+						return (int) ( $a["column"] ?? 0 ) <=> (int) ( $b["column"] ?? 0 );
+					}
+				);
+			}
+		}
+		unset( $errors );
+
+		$writer = new XMLWriter();
+		$writer->openMemory();
+		$writer->setIndent( true );
+		$writer->startDocument( "1.0", "UTF-8" );
+		$writer->startElement( "checkstyle" );
+		if ( "" !== $version ) {
+			$writer->writeAttribute( "version", $version );
+		}
+
+		foreach ( $files as $name => $errors ) {
+			$writer->startElement( "file" );
+			$writer->writeAttribute( "name", $name );
+			foreach ( $errors as $attrs ) {
+				$writer->startElement( "error" );
+				foreach ( $attrs as $attr_name => $attr_value ) {
+					$writer->writeAttribute( $attr_name, $attr_value );
+				}
+				$writer->endElement();
+			}
+			$writer->endElement();
+		}
+
+		$writer->endElement();
+		$writer->endDocument();
+
+		$xml_output = $writer->outputMemory();
+		$target_dir = dirname( $target_file );
+		$tmp_file   = tempnam( "" !== $target_dir ? $target_dir : ".", ".phpcs-checkstyle-" );
+		if ( false === $tmp_file ) {
+			exit( 1 );
+		}
+		if ( false === file_put_contents( $tmp_file, $xml_output ) ) {
+			@unlink( $tmp_file );
+			exit( 1 );
+		}
+		$current_umask = umask();
+		@chmod( $tmp_file, 0666 & ~$current_umask );
+		if ( ! @rename( $tmp_file, $target_file ) ) {
+			@unlink( $tmp_file );
+			exit( 1 );
+		}
+		exit( 0 );
+	' -- "$TARGET_FILE" "$MAIN_FILE" "$FEATURE_FILE" "$FEATURE_BASE_DIR"
+}
+
 OWNED_LOCK_DIR=""
 EPHEMERAL_FEATURE_DIR=""
 PHPCS_OUTPUT=""
+MAIN_CHECKSTYLE_OUTPUT=""
+FEATURE_CHECKSTYLE_OUTPUT=""
 cleanup() {
 	if [ -n "$EPHEMERAL_FEATURE_DIR" ]; then
 		rm -rf "$EPHEMERAL_FEATURE_DIR"
@@ -177,6 +332,14 @@ cleanup() {
 	if [ -n "$PHPCS_OUTPUT" ]; then
 		rm -f "$PHPCS_OUTPUT"
 		PHPCS_OUTPUT=""
+	fi
+	if [ -n "$MAIN_CHECKSTYLE_OUTPUT" ]; then
+		rm -f "$MAIN_CHECKSTYLE_OUTPUT"
+		MAIN_CHECKSTYLE_OUTPUT=""
+	fi
+	if [ -n "$FEATURE_CHECKSTYLE_OUTPUT" ]; then
+		rm -f "$FEATURE_CHECKSTYLE_OUTPUT"
+		FEATURE_CHECKSTYLE_OUTPUT=""
 	fi
 	if [ -n "$OWNED_LOCK_DIR" ]; then
 		release_cache_lock "$OWNED_LOCK_DIR" "$$"
@@ -191,17 +354,29 @@ trap 'exit 143' TERM
 NO_CACHE=0
 USER_CACHE_ARG=0
 SKIP_DEFAULT_CACHE=0
+CHECK_BLOCKS=1
+CHECKSTYLE_REPORT_FILE=""
+HAS_REPORT_ARG=0
+QUIET_ARG=0
 if [ -n "${WP_CLI_TEST_NO_CACHE:-}" ]; then
 	NO_CACHE=1
 fi
 
-# Inspect CLI options (stopping at `--`) so explicit cache flags always win and
-# flags that change recorded error/warning counts without invalidating PHPCS's
-# cache key (`-m`, `-n`, `-w`, `--severity*`, `--error-severity*`,
-# `--warning-severity*`) never poison the default cache.
+# Inspect CLI options so explicit cache flags always win, flags that change
+# recorded error/warning counts without invalidating PHPCS's cache key
+# (`-m`, `-n`, `-w`, `--severity*`, `--error-severity*`, `--warning-severity*`)
+# never poison the default cache, `--report-checkstyle=<file>` is also populated
+# for feature blocks, and narrowing the run to a path (including STDIN `-` or
+# anything after `--`) leaves feature blocks alone.
 SKIP_NEXT=0
+AFTER_DOUBLE_DASH=0
 for ARG in "$@"
 do
+	if [ "$AFTER_DOUBLE_DASH" -eq 1 ]; then
+		CHECK_BLOCKS=0
+		continue
+	fi
+
 	if [ "$SKIP_NEXT" -eq 1 ]; then
 		SKIP_NEXT=0
 		continue
@@ -209,7 +384,10 @@ do
 
 	case "$ARG" in
 		--)
-			break
+			AFTER_DOUBLE_DASH=1
+			;;
+		-)
+			CHECK_BLOCKS=0
 			;;
 		-d)
 			SKIP_NEXT=1
@@ -220,6 +398,12 @@ do
 			;;
 		--cache|--cache=*)
 			USER_CACHE_ARG=1
+			;;
+		--report=*)
+			HAS_REPORT_ARG=1
+			;;
+		--report-checkstyle=*)
+			CHECKSTYLE_REPORT_FILE="${ARG#--report-checkstyle=}"
 			;;
 		--severity|--severity=*|--error-severity|--error-severity=*|--warning-severity|--warning-severity=*)
 			SKIP_DEFAULT_CACHE=1
@@ -232,18 +416,15 @@ do
 					SKIP_DEFAULT_CACHE=1
 					;;
 			esac
+			case "$ARG" in
+				*q*)
+					QUIET_ARG=1
+					;;
+			esac
 			;;
-	esac
-done
-
-# An argument naming what to check applies to the files of the package itself,
-# so the blocks are left alone once a run has been narrowed down to a path.
-CHECK_BLOCKS=1
-for ARG in "$@"
-do
-	case "$ARG" in
-		-*) ;;
-		*) CHECK_BLOCKS=0 ;;
+		*)
+			CHECK_BLOCKS=0
+			;;
 	esac
 done
 
@@ -301,40 +482,8 @@ if [ "$NEED_STEP1_CACHE" -eq 1 ] || [ "$NEED_STEP2_CACHE" -eq 1 ]; then
 	fi
 fi
 
-# 1. Run standard PHP code style check if a configuration file exists.
-if [ "$HAS_PHPCS_CONFIG" -eq 1 ]
-then
-	EXTRA_ARGS=""
-
-	# Compact, one-line-per-violation output without the progress ticker.
-	# Useful for CI logs and for AI coding agents, which pay for every token of
-	# the report they read back.
-	if [ -n "${WP_CLI_TEST_QUIET}" ]; then
-		EXTRA_ARGS="-q"
-
-		# A report asked for on the command line wins. PHPCS does not let a
-		# later --report replace an earlier one -- 3.x prints both reports and
-		# 4.x keeps only the first it saw -- so the compact one has to stay out
-		# of the way rather than rely on ordering.
-		case " $* " in
-			*" --report="*|*" --report-"*) ;;
-			*) EXTRA_ARGS="${EXTRA_ARGS} --report=emacs" ;;
-		esac
-	fi
-
-	if [ "$NO_CACHE" -eq 1 ] && [ "$USER_CACHE_ARG" -eq 0 ]; then
-		# shellcheck disable=SC2086 # Intentional word splitting of the optional arguments.
-		vendor/bin/phpcs $EXTRA_ARGS --no-cache "$@" || EXIT_CODE=$?
-	elif [ "$NEED_STEP1_CACHE" -eq 1 ] && [ -n "$PHPCS_CACHE_FILE" ]; then
-		# shellcheck disable=SC2086 # Intentional word splitting of the optional arguments.
-		vendor/bin/phpcs $EXTRA_ARGS --cache="$PHPCS_CACHE_FILE" "$@" || EXIT_CODE=$?
-	else
-		# shellcheck disable=SC2086 # Intentional word splitting of the optional arguments.
-		vendor/bin/phpcs $EXTRA_ARGS "$@" || EXIT_CODE=$?
-	fi
-fi
-
-# 2. Run PHPCS over the PHP blocks in .feature files.
+# Resolve the root of wp-cli-tests before step 1 so we know up front whether
+# feature-block checks will run and combine Checkstyle output atomically.
 # Composer installs this script as a symlink in the vendor binary directory, so
 # it has to be resolved before the root of this package can be derived from it.
 SOURCE="$0"
@@ -350,6 +499,74 @@ do
 done
 DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
 
+RUN_FEATURE_BLOCKS=0
+if [ "$CHECK_BLOCKS" -eq 1 ] && [ -d "features" ] \
+	&& [ -f "$DIR/utils/extract-feature-php.php" ]; then
+	RUN_FEATURE_BLOCKS=1
+fi
+
+# 1. Run standard PHP code style check if a configuration file exists.
+if [ "$HAS_PHPCS_CONFIG" -eq 1 ]
+then
+	EXTRA_ARGS=""
+
+	# Compact, one-line-per-violation output without the progress ticker.
+	# Useful for CI logs and for AI coding agents, which pay for every token of
+	# the report they read back.
+	if [ -n "${WP_CLI_TEST_QUIET}" ]; then
+		if [ "$QUIET_ARG" -eq 0 ]; then
+			EXTRA_ARGS="-q"
+		fi
+
+		# A report asked for on the command line wins. PHPCS does not let a
+		# later --report replace an earlier one -- 3.x prints both reports and
+		# 4.x keeps only the first it saw -- so the compact one has to stay out
+		# of the way rather than rely on ordering.
+		case " $* " in
+			*" --report="*|*" --report-"*) ;;
+			*) EXTRA_ARGS="${EXTRA_ARGS} --report=emacs" ;;
+		esac
+	fi
+
+	# When feature-block checks will also run and a Checkstyle report was
+	# requested, write step 1's Checkstyle report to a per-invocation temp file
+	# so the final destination is only populated once, atomically, from this
+	# invocation's own outputs.
+	if [ "$RUN_FEATURE_BLOCKS" -eq 1 ] && [ -n "$CHECKSTYLE_REPORT_FILE" ]; then
+		MAIN_CHECKSTYLE_OUTPUT=$(mktemp 2>/dev/null || mktemp -t 'main_phpcs_checkstyle')
+		REWRITE_STOP=0
+		REWRITE_COUNT=$#
+		while [ "$REWRITE_COUNT" -gt 0 ]; do
+			CUR_ARG="$1"
+			shift
+			if [ "$REWRITE_STOP" -eq 0 ]; then
+				case "$CUR_ARG" in
+					--)
+						REWRITE_STOP=1
+						;;
+					--report-checkstyle=*)
+						CUR_ARG="--report-checkstyle=$MAIN_CHECKSTYLE_OUTPUT"
+						;;
+				esac
+			fi
+			set -- "$@" "$CUR_ARG"
+			REWRITE_COUNT=$((REWRITE_COUNT - 1))
+		done
+	fi
+
+	if [ "$NO_CACHE" -eq 1 ] && [ "$USER_CACHE_ARG" -eq 0 ]; then
+		# shellcheck disable=SC2086 # Intentional word splitting of the optional arguments.
+		vendor/bin/phpcs $EXTRA_ARGS --no-cache "$@" || EXIT_CODE=$?
+	elif [ "$NEED_STEP1_CACHE" -eq 1 ] && [ -n "$PHPCS_CACHE_FILE" ]; then
+		# shellcheck disable=SC2086 # Intentional word splitting of the optional arguments.
+		vendor/bin/phpcs $EXTRA_ARGS --cache="$PHPCS_CACHE_FILE" "$@" || EXIT_CODE=$?
+	else
+		# shellcheck disable=SC2086 # Intentional word splitting of the optional arguments.
+		vendor/bin/phpcs $EXTRA_ARGS "$@" || EXIT_CODE=$?
+	fi
+fi
+
+# 2. Run PHPCS over the PHP blocks in .feature files.
 # A ruleset of the same purpose in the package root replaces the defaults
 # wholesale. Both scripts use the same ruleset otherwise, so that the check and
 # the fixer cannot disagree over which sniff applies to a block.
@@ -368,8 +585,7 @@ then
 	FEATURE_STANDARD="WP_CLI_CS_Feature_Files"
 fi
 
-if [ "$CHECK_BLOCKS" -eq 1 ] && [ -d "features" ] \
-	&& [ -f "$DIR/utils/extract-feature-php.php" ]
+if [ "$RUN_FEATURE_BLOCKS" -eq 1 ]
 then
 	PHPCS_OUTPUT=$(mktemp 2>/dev/null || mktemp -t 'feature_phpcs_output')
 	FEATURE_CACHE_FILE=""
@@ -387,8 +603,10 @@ then
 	fi
 
 	# Results are only reported when the extraction they are based on succeeded.
+	FEATURE_EXTRACTION_OK=0
 	if php "$DIR/utils/extract-feature-php.php" extract features "$FEATURE_DIR"
 	then
+		FEATURE_EXTRACTION_OK=1
 		if [ -n "$(ls -A "$FEATURE_DIR" 2>/dev/null)" ]
 		then
 			# The report is written to a file so that the status of PHPCS itself
@@ -396,17 +614,25 @@ then
 			# `--basepath` reduces the reported paths to the part that is worth
 			# showing, which also keeps PHPCS from truncating them from the left
 			# once they grow past the width of the report.
-			if [ -n "$FEATURE_CACHE_FILE" ]; then
-				vendor/bin/phpcs --standard="$FEATURE_STANDARD" \
-					--parallel=8 \
-					--cache="$FEATURE_CACHE_FILE" \
-					--basepath="$FEATURE_DIR" "$FEATURE_DIR" >"$PHPCS_OUTPUT" 2>&1 || EXIT_CODE=$?
-			else
-				vendor/bin/phpcs --standard="$FEATURE_STANDARD" \
-					--parallel=8 \
-					--no-cache \
-					--basepath="$FEATURE_DIR" "$FEATURE_DIR" >"$PHPCS_OUTPUT" 2>&1 || EXIT_CODE=$?
+			set -- --standard="$FEATURE_STANDARD" --parallel=8
+			if [ "$QUIET_ARG" -eq 1 ] || [ -n "${WP_CLI_TEST_QUIET:-}" ]; then
+				set -- "$@" -q
 			fi
+			if [ -n "$FEATURE_CACHE_FILE" ]; then
+				set -- "$@" --cache="$FEATURE_CACHE_FILE"
+			else
+				set -- "$@" --no-cache
+			fi
+			if [ -n "$CHECKSTYLE_REPORT_FILE" ]; then
+				FEATURE_CHECKSTYLE_OUTPUT=$(mktemp 2>/dev/null || mktemp -t 'feature_phpcs_checkstyle')
+				if [ "$HAS_REPORT_ARG" -eq 1 ]; then
+					set -- "$@" --report=full
+				fi
+				set -- "$@" --report-checkstyle="$FEATURE_CHECKSTYLE_OUTPUT"
+			fi
+			set -- "$@" --basepath="$FEATURE_DIR" "$FEATURE_DIR"
+
+			vendor/bin/phpcs "$@" >"$PHPCS_OUTPUT" 2>&1 || EXIT_CODE=$?
 
 			# Findings are reported against the feature files they came from.
 			sed -E \
@@ -416,6 +642,16 @@ then
 		fi
 	else
 		EXIT_CODE=1
+	fi
+
+	if [ -n "$CHECKSTYLE_REPORT_FILE" ]; then
+		if [ -s "$MAIN_CHECKSTYLE_OUTPUT" ] || [ -s "$FEATURE_CHECKSTYLE_OUTPUT" ] || [ "$FEATURE_EXTRACTION_OK" -eq 1 ]; then
+			if ! merge_checkstyle_report "$CHECKSTYLE_REPORT_FILE" "$MAIN_CHECKSTYLE_OUTPUT" "$FEATURE_CHECKSTYLE_OUTPUT" "$FEATURE_DIR"; then
+				if [ "$EXIT_CODE" -eq 0 ]; then
+					EXIT_CODE=1
+				fi
+			fi
+		fi
 	fi
 fi
 

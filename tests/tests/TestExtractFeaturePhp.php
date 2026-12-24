@@ -731,4 +731,44 @@ class TestExtractFeaturePhp extends FeatureFilesTestCase {
 		$this->assertSame( 0, $exit_code, implode( "\n", $output ) );
 		$this->assertSame( '[true,true,false,true,true]', implode( "\n", $output ) );
 	}
+
+	public function test_extracts_and_updates_non_php_file_with_php_media_type(): void {
+		$feature_file = $this->create_feature_file(
+			'shell.feature',
+			"Feature: Shell\n"
+			. "\n"
+			. "  Scenario: PHP-only session\n"
+			. "    Given a session file:\n"
+			. "      \"\"\"php\n"
+			. "      \$a = get_option('home');\n"
+			. "      \"\"\"\n"
+			. "\n"
+			. "  Scenario: Mixed REPL session\n"
+			. "    Given a session file:\n"
+			. "      \"\"\"\n"
+			. "      \$a = 1;\n"
+			. "      restart\n"
+			. "      \"\"\"\n"
+			. "\n"
+			. "  Scenario: Expectation with php media type is not extracted for fixing\n"
+			. "    Then STDOUT should contain:\n"
+			. "      \"\"\"php\n"
+			. "      \$a = 1;\n"
+			. "      \"\"\"\n"
+		);
+
+		$extract = $this->run_script( array( 'extract', 'features', 'extracted' ) );
+		$this->assertSame( 0, $extract['exit_code'], $extract['output'] );
+		$this->assertSame( array( 'shell.feature_L5_E7_NOPHP.php' ), $this->get_extracted_files() );
+
+		// Simulate phpcbf fixing the extracted block and verify update writes it back while preserving `"""php`.
+		$extracted_path = $this->target_dir . '/shell.feature_L5_E7_NOPHP.php';
+		file_put_contents( $extracted_path, "\n\n\n\n<?php\n\$a = get_option( 'home' );\n" );
+
+		$update = $this->run_script( array( 'update', 'features', 'extracted' ) );
+		$this->assertSame( 0, $update['exit_code'], $update['output'] );
+
+		$updated = (string) file_get_contents( $feature_file );
+		$this->assertStringContainsString( "      \"\"\"php\n      \$a = get_option( 'home' );\n      \"\"\"", $updated );
+	}
 }

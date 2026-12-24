@@ -21,7 +21,8 @@ use function strpos;
 final class WPCliAddHookCallbackRule implements Rule {
 
 	private const KNOWN_HOOK_ARGS = [
-		'find_command_to_run_pre'            => 0,
+		'find_command_to_run_pre'            => 1,
+		'unregistered_command_hint'          => 2,
 		'before_wp_load'                     => 0,
 		'before_wp_config_load'              => 0,
 		'after_wp_config_load'               => 0,
