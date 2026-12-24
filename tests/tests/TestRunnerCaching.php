@@ -584,6 +584,39 @@ class TestRunnerCaching extends TestCase {
 		$clean_xml = simplexml_load_file( $checkstyle_file );
 		$this->assertInstanceOf( \SimpleXMLElement::class, $clean_xml );
 		$this->assertCount( 0, $clean_xml->file );
+
+		// Re-seed a failing report, then remove the last PHP block altogether:
+		// extraction leaves no files, yet the stale report must still be replaced with an empty one.
+		file_put_contents(
+			$this->project_dir . '/features/example.feature',
+			"Feature: Example\n"
+			. "  Scenario: Failing again\n"
+			. "    Given a first.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$first=1;\n"
+			. "      \"\"\"\n"
+		);
+		$failing_again = $this->run_runner(
+			'run-phpcs-tests',
+			[ '-q', '--report=full', '--report-checkstyle=' . $checkstyle_file ]
+		);
+		$this->assertNotSame( 0, $failing_again['exit_code'], $failing_again['output'] );
+
+		file_put_contents(
+			$this->project_dir . '/features/example.feature',
+			"Feature: Example\n"
+			. "  Scenario: No PHP blocks\n"
+			. "    Given an empty directory\n"
+		);
+		$no_blocks = $this->run_runner(
+			'run-phpcs-tests',
+			[ '-q', '--report=full', '--report-checkstyle=' . $checkstyle_file ]
+		);
+		$this->assertSame( 0, $no_blocks['exit_code'], $no_blocks['output'] );
+		$no_blocks_xml = simplexml_load_file( $checkstyle_file );
+		$this->assertInstanceOf( \SimpleXMLElement::class, $no_blocks_xml );
+		$this->assertCount( 0, $no_blocks_xml->file );
 	}
 
 	public function test_phpstan_caches_feature_batches_separately_and_aggregates_parallel_runs(): void {

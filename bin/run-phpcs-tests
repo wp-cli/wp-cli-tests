@@ -181,10 +181,6 @@ merge_checkstyle_report() {
 		$has_main    = "" !== $main_file && is_file( $main_file ) && filesize( $main_file ) > 0;
 		$has_feature = "" !== $feature_file && is_file( $feature_file ) && filesize( $feature_file ) > 0;
 
-		if ( ! $has_main && ! $has_feature ) {
-			exit( 0 );
-		}
-
 		$use_errors = libxml_use_internal_errors( true );
 		$version    = "";
 		$files      = [];
@@ -607,8 +603,10 @@ then
 	fi
 
 	# Results are only reported when the extraction they are based on succeeded.
+	FEATURE_EXTRACTION_OK=0
 	if php "$DIR/utils/extract-feature-php.php" extract features "$FEATURE_DIR"
 	then
+		FEATURE_EXTRACTION_OK=1
 		if [ -n "$(ls -A "$FEATURE_DIR" 2>/dev/null)" ]
 		then
 			# The report is written to a file so that the status of PHPCS itself
@@ -647,7 +645,7 @@ then
 	fi
 
 	if [ -n "$CHECKSTYLE_REPORT_FILE" ]; then
-		if [ -s "$MAIN_CHECKSTYLE_OUTPUT" ] || [ -s "$FEATURE_CHECKSTYLE_OUTPUT" ]; then
+		if [ -s "$MAIN_CHECKSTYLE_OUTPUT" ] || [ -s "$FEATURE_CHECKSTYLE_OUTPUT" ] || [ "$FEATURE_EXTRACTION_OK" -eq 1 ]; then
 			if ! merge_checkstyle_report "$CHECKSTYLE_REPORT_FILE" "$MAIN_CHECKSTYLE_OUTPUT" "$FEATURE_CHECKSTYLE_OUTPUT" "$FEATURE_DIR"; then
 				if [ "$EXIT_CODE" -eq 0 ]; then
 					EXIT_CODE=1
