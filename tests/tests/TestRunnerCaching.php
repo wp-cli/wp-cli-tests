@@ -337,6 +337,190 @@ class TestRunnerCaching extends TestCase {
 		$this->assertDirectoryExists( $lock_dir, 'Live lock held by another process must not be removed.' );
 	}
 
+	public function test_phpcs_d_option_keeps_feature_blocks_and_double_dash_path_skips_them(): void {
+		touch( $this->project_dir . '/phpcs.xml.dist' );
+		mkdir( $this->project_dir . '/features' );
+		file_put_contents(
+			$this->project_dir . '/features/example.feature',
+			"Feature: Example\n"
+			. "  Scenario: A PHP block\n"
+			. "    Given a test.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$foo = 'bar';\n"
+			. "      \"\"\"\n"
+		);
+
+		$log_file = $this->install_phpcs_stub();
+
+		// `-d <key=value>` is a flag with a value, not a path, so feature blocks still run.
+		$with_ini = $this->run_runner( 'run-phpcs-tests', [ '-d', 'memory_limit=512M' ] );
+		$this->assertSame( 0, $with_ini['exit_code'], $with_ini['output'] );
+		$this->assertCount( 2, $this->consume_log( $log_file ) );
+
+		// A path after `--` narrows the run to that file, so feature blocks are skipped.
+		$after_double_dash = $this->run_runner( 'run-phpcs-tests', [ '--', '-m.php' ] );
+		$this->assertSame( 0, $after_double_dash['exit_code'], $after_double_dash['output'] );
+		$this->assertCount( 1, $this->consume_log( $log_file ) );
+	}
+
+	public function test_phpcs_merges_feature_block_findings_into_checkstyle_report(): void {
+		$real_phpcs = dirname( __DIR__, 2 ) . '/vendor/bin/phpcs';
+		$this->assertFileExists( $real_phpcs );
+		symlink( $real_phpcs, $this->project_dir . '/vendor/bin/phpcs' );
+
+		mkdir( $this->project_dir . '/src', 0777, true );
+		mkdir( $this->project_dir . '/features/sub', 0777, true );
+
+		file_put_contents(
+			$this->project_dir . '/phpcs.xml.dist',
+			"<?xml version=\"1.0\"?>\n"
+			. "<ruleset name=\"Test\">\n"
+			. "\t<file>src</file>\n"
+			. "\t<arg name=\"basepath\" value=\"./\"/>\n"
+			. "\t<rule ref=\"WordPress.WhiteSpace.OperatorSpacing\"/>\n"
+			. "</ruleset>\n"
+		);
+		file_put_contents(
+			$this->project_dir . '/src/example.php',
+			"<?php\n\$a=1;\n"
+		);
+		file_put_contents(
+			$this->project_dir . '/features/example.feature',
+			"Feature: Example\n"
+			. "  Scenario: Two blocks\n"
+			. "    Given a first.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$first=1;\n"
+			. "      \"\"\"\n"
+			. "    And a second.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$second=2;\n"
+			. "      \"\"\"\n"
+		);
+		file_put_contents(
+			$this->project_dir . '/features/sub/nested.feature',
+			"Feature: Nested\n"
+			. "  Scenario: Nested block\n"
+			. "    Given a nested.php file:\n"
+			. "      \"\"\"\n"
+			. "      \$nested=3;\n"
+			. "      \"\"\"\n"
+		);
+
+		$cache_file      = $this->temp_dir . '/phpcs-cache.json';
+		$checkstyle_file = $this->temp_dir . '/phpcs-checkstyle-report.xml';
+
+		$result = $this->run_runner(
+			'run-phpcs-tests',
+			[
+				'-q',
+				'--cache=' . $cache_file,
+				'--report=full',
+				'--report-checkstyle=' . $checkstyle_file,
+			]
+		);
+
+		$this->assertNotSame( 0, $result['exit_code'], $result['output'] );
+		$this->assertStringContainsString( 'FILE: src/example.php', $result['output'] );
+		$this->assertStringContainsString( 'FILE: features/example.feature', $result['output'] );
+		$this->assertStringContainsString( 'FILE: features/sub/nested.feature', $result['output'] );
+		$this->assertStringNotContainsString( '_HASPHP.php', $result['output'] );
+		$this->assertStringNotContainsString( '_NOPHP.php', $result['output'] );
+
+		$this->assertFileExists( $checkstyle_file );
+		$raw_xml = (string) file_get_contents( $checkstyle_file );
+		$this->assertStringNotContainsString( '_HASPHP.php', $raw_xml );
+		$this->assertStringNotContainsString( '_NOPHP.php', $raw_xml );
+
+		$xml = simplexml_load_string( $raw_xml );
+		$this->assertInstanceOf( \SimpleXMLElement::class, $xml );
+
+		$by_file = [];
+		foreach ( $xml->file as $file_node ) {
+			$name = (string) $file_node['name'];
+			$this->assertArrayNotHasKey( $name, $by_file, "Duplicate <file> node for {$name}." );
+			$lines = [];
+			foreach ( $file_node->error as $error_node ) {
+				$lines[] = (int) $error_node['line'];
+			}
+			$by_file[ $name ] = $lines;
+		}
+
+		$this->assertArrayHasKey( 'src/example.php', $by_file );
+		$this->assertContains( 2, $by_file['src/example.php'] );
+
+		$this->assertArrayHasKey( 'features/example.feature', $by_file );
+		$this->assertSame( [ 6, 6, 11, 11 ], $by_file['features/example.feature'] );
+
+		$this->assertArrayHasKey( 'features/sub/nested.feature', $by_file );
+		$this->assertSame( [ 5, 5 ], $by_file['features/sub/nested.feature'] );
+
+		// When the main PHPCS run is clean, feature findings still populate the checkstyle report.
+		file_put_contents( $this->project_dir . '/src/example.php', "<?php\n\$a = 1;\n" );
+		unlink( $checkstyle_file );
+
+		$feature_only = $this->run_runner(
+			'run-phpcs-tests',
+			[
+				'-q',
+				'--cache=' . $cache_file,
+				'--report=full',
+				'--report-checkstyle=' . $checkstyle_file,
+			]
+		);
+
+		$this->assertNotSame( 0, $feature_only['exit_code'], $feature_only['output'] );
+		$this->assertFileExists( $checkstyle_file );
+		$feature_only_xml = simplexml_load_file( $checkstyle_file );
+		$this->assertInstanceOf( \SimpleXMLElement::class, $feature_only_xml );
+
+		$feature_only_files = [];
+		foreach ( $feature_only_xml->file as $file_node ) {
+			$feature_only_files[] = (string) $file_node['name'];
+		}
+		sort( $feature_only_files );
+		$this->assertSame( [ 'features/example.feature', 'features/sub/nested.feature' ], $feature_only_files );
+
+		// When feature blocks are clean and only the main run fails, the main report stays intact.
+		file_put_contents( $this->project_dir . '/src/example.php', "<?php\n\$a=1;\n" );
+		file_put_contents(
+			$this->project_dir . '/features/example.feature',
+			"Feature: Example\n"
+			. "  Scenario: Clean block\n"
+			. "    Given a clean.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$first = 1;\n"
+			. "      \"\"\"\n"
+		);
+		unlink( $this->project_dir . '/features/sub/nested.feature' );
+		unlink( $checkstyle_file );
+
+		$main_only = $this->run_runner(
+			'run-phpcs-tests',
+			[
+				'-q',
+				'--cache=' . $cache_file,
+				'--report=full',
+				'--report-checkstyle=' . $checkstyle_file,
+			]
+		);
+
+		$this->assertNotSame( 0, $main_only['exit_code'], $main_only['output'] );
+		$this->assertFileExists( $checkstyle_file );
+		$main_only_xml = simplexml_load_file( $checkstyle_file );
+		$this->assertInstanceOf( \SimpleXMLElement::class, $main_only_xml );
+
+		$main_only_files = [];
+		foreach ( $main_only_xml->file as $file_node ) {
+			$main_only_files[] = (string) $file_node['name'];
+		}
+		$this->assertSame( [ 'src/example.php' ], $main_only_files );
+	}
+
 	public function test_phpstan_caches_feature_batches_separately_and_aggregates_parallel_runs(): void {
 		touch( $this->project_dir . '/phpstan-feature-files.neon.dist' );
 		mkdir( $this->project_dir . '/features' );

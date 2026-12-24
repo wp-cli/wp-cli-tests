@@ -97,17 +97,43 @@ function version_tags(
 }
 
 /**
+ * Expand an unpinned Docker image series tag (major or major.minor) so version
+ * comparisons treat it as the latest release in that series rather than `.0`.
+ *
+ * For example, `mysql:8.0` pulls the latest `8.0.x` patch release, so comparing
+ * it as `8.0.9999` ensures `@require-mysql-8.0.19` runs while `@require-mysql-8.4`
+ * is still skipped. Explicit three-part tags like `8.0.18` are kept as-is.
+ *
+ * @param string $version Detected version string from a Docker image tag.
+ * @return string Version string to use for comparisons.
+ */
+function expand_docker_series_version( $version ) {
+	if ( '' === $version ) {
+		return '';
+	}
+
+	$parts = explode( '.', $version );
+	if ( count( $parts ) >= 3 ) {
+		return $version;
+	}
+
+	return implode( '.', array_pad( $parts, 3, '9999' ) );
+}
+
+/**
  * Detect the database type and version from Docker settings or the DB client.
  *
- * @return array{type: 'mysql'|'mariadb', version: string}
+ * @return array{type: 'mysql'|'mariadb', version: string, compare_version: string}
  */
 function get_db_type_and_version() {
 	// Docker workers run their own database server of the given image, so it decides.
 	$docker_db = getenv( 'WP_CLI_TEST_DOCKER_DB' );
 	if ( getenv( 'WP_CLI_TEST_DOCKER' ) && is_string( $docker_db ) && preg_match( '@^(?:[^/]+/)*(mysql|mariadb)(?::([0-9]+(?:\.[0-9]+)*))?@', $docker_db, $matches ) ) {
+		$version = isset( $matches[2] ) ? $matches[2] : '';
 		return array(
-			'type'    => $matches[1],
-			'version' => isset( $matches[2] ) ? $matches[2] : '',
+			'type'            => $matches[1],
+			'version'         => $version,
+			'compare_version' => expand_docker_series_version( $version ),
 		);
 	}
 
@@ -128,8 +154,9 @@ function get_db_type_and_version() {
 	if ( null === $client_binary ) {
 		// No client binary found, return defaults.
 		return array(
-			'type'    => 'mysql',
-			'version' => '',
+			'type'            => 'mysql',
+			'version'         => '',
+			'compare_version' => '',
 		);
 	}
 
@@ -184,8 +211,9 @@ function get_db_type_and_version() {
 	$db_version = isset( $version[0] ) ? $version[0] : '';
 
 	return array(
-		'type'    => $db_type,
-		'version' => $db_version,
+		'type'            => $db_type,
+		'version'         => $db_version,
+		'compare_version' => $db_version,
 	);
 }
 
@@ -313,20 +341,20 @@ if ( tag_in_use( '@require-mysql-socket', $features_folder ) && ! has_mysql_sock
 	$skip_tags[] = '@require-mysql-socket';
 }
 
-$db_info    = get_db_type_and_version();
-$db_version = $db_info['version'];
+$db_info            = get_db_type_and_version();
+$db_version         = $db_info['version'];
+$db_compare_version = $db_info['compare_version'];
 // Use detected database type from server, unless WP_CLI_TEST_DBTYPE is 'sqlite'.
 $env_db_type = getenv( 'WP_CLI_TEST_DBTYPE' );
 $db_type     = 'sqlite' === $env_db_type ? 'sqlite' : $db_info['type'];
 
 switch ( $db_type ) {
 	case 'mariadb':
-		$db_version = get_db_version();
-		$skip_tags  = array_merge(
+		$skip_tags = array_merge(
 			$skip_tags,
 			[ '@require-mysql', '@require-sqlite', '@skip-mariadb' ],
-			version_tags( 'require-mariadb', $db_version, '<', $features_folder ),
-			version_tags( 'less-than-mariadb', $db_version, '>=', $features_folder )
+			version_tags( 'require-mariadb', $db_compare_version, '<', $features_folder ),
+			version_tags( 'less-than-mariadb', $db_compare_version, '>=', $features_folder )
 		);
 		break;
 	case 'sqlite':
@@ -337,12 +365,11 @@ switch ( $db_type ) {
 		break;
 	case 'mysql':
 	default:
-		$db_version = get_db_version();
-		$skip_tags  = array_merge(
+		$skip_tags = array_merge(
 			$skip_tags,
 			[ '@require-mariadb', '@require-sqlite', '@skip-mysql' ],
-			version_tags( 'require-mysql', $db_version, '<', $features_folder ),
-			version_tags( 'less-than-mysql', $db_version, '>=', $features_folder )
+			version_tags( 'require-mysql', $db_compare_version, '<', $features_folder ),
+			version_tags( 'less-than-mysql', $db_compare_version, '>=', $features_folder )
 		);
 		break;
 }

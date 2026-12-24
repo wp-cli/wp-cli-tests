@@ -377,6 +377,99 @@ class TestBehatTags extends TestCase {
 		$this->assertSame( $expected, $output );
 	}
 
+	/**
+	 * @dataProvider data_behat_tags_docker_db_series_granularity
+	 *
+	 * @param string        $docker_db
+	 * @param string        $feature_tags
+	 * @param array<string> $expected_db_skips
+	 */
+	#[DataProvider( 'data_behat_tags_docker_db_series_granularity' )] // phpcs:ignore PHPCompatibility.Attributes.NewAttributes.PHPUnitAttributeFound
+	public function test_behat_tags_docker_db_series_granularity( string $docker_db, string $feature_tags, array $expected_db_skips ): void {
+		if ( Utils\is_windows() ) {
+			$this->markTestSkipped( 'The scenarios do not run in Docker containers on Windows.' );
+		}
+
+		file_put_contents( $this->temp_dir . DIRECTORY_SEPARATOR . 'features' . DIRECTORY_SEPARATOR . 'db.feature', $feature_tags );
+
+		$base_expecteds = array( '~@github-api', '~@broken' );
+		if ( 'sqlite' !== getenv( 'WP_CLI_TEST_OBJECT_CACHE' ) ) {
+			$base_expecteds[] = '~@require-object-cache';
+		} else {
+			$base_expecteds[] = '~@skip-object-cache';
+		}
+
+		$expected = '--tags=' . implode( '&&', array_merge( $base_expecteds, $expected_db_skips ) );
+		$output   = $this->run_with_env(
+			array(
+				'GITHUB_TOKEN'          => null,
+				'WP_VERSION'            => null,
+				'WP_CLI_TEST_DBTYPE'    => 'mysql',
+				'WP_CLI_TEST_DOCKER'    => 'force',
+				'WP_CLI_TEST_DOCKER_DB' => $docker_db,
+			)
+		);
+		$this->assertSame( $expected, $output );
+	}
+
+	/**
+	 * @return array<string, array{string, string, array<string>}>
+	 */
+	public static function data_behat_tags_docker_db_series_granularity(): array {
+		return array(
+			'rolling mysql minor series satisfies patch requirements' => array(
+				'mysql:8.0',
+				'@require-mysql-8.0 @require-mysql-8.0.19 @require-mysql-8.4 @less-than-mysql-8.0 @less-than-mysql-8.0.19 @less-than-mysql-8.4',
+				array( '~@require-mariadb', '~@require-sqlite', '~@skip-mysql', '~@require-mysql-8.4', '~@less-than-mysql-8.0', '~@less-than-mysql-8.0.19' ),
+			),
+			'explicit mysql patch tag enforces exact patch version' => array(
+				'mysql:8.0.18',
+				'@require-mysql-8.0 @require-mysql-8.0.18 @require-mysql-8.0.19 @less-than-mysql-8.0.18 @less-than-mysql-8.0.19',
+				array( '~@require-mariadb', '~@require-sqlite', '~@skip-mysql', '~@require-mysql-8.0.19', '~@less-than-mysql-8.0.18' ),
+			),
+			'rolling mariadb major series satisfies minor and patch requirements' => array(
+				'mariadb:11',
+				'@require-mariadb-11 @require-mariadb-11.4 @require-mariadb-11.4.2 @require-mariadb-12.0 @less-than-mariadb-11.4 @less-than-mariadb-12.0',
+				array( '~@require-mysql', '~@require-sqlite', '~@skip-mariadb', '~@require-mariadb-12.0', '~@less-than-mariadb-11.4' ),
+			),
+			'rolling mariadb minor series satisfies patch requirements' => array(
+				'mariadb:10.11',
+				'@require-mariadb-10.11.5 @require-mariadb-11.4 @less-than-mariadb-10.11.5 @less-than-mariadb-11',
+				array( '~@require-mysql', '~@require-sqlite', '~@skip-mariadb', '~@require-mariadb-11.4', '~@less-than-mariadb-10.11.5' ),
+			),
+			'qualified registry image with variant suffix' => array(
+				'docker.io/library/mysql:8.0-oracle',
+				'@require-mysql-8.0.19 @require-mysql-8.4 @less-than-mysql-8.0.19',
+				array( '~@require-mariadb', '~@require-sqlite', '~@skip-mysql', '~@require-mysql-8.4', '~@less-than-mysql-8.0.19' ),
+			),
+		);
+	}
+
+	public function test_docker_db_series_reports_unpadded_version_in_summary(): void {
+		if ( Utils\is_windows() ) {
+			$this->markTestSkipped( 'The scenarios do not run in Docker containers on Windows.' );
+		}
+
+		file_put_contents(
+			$this->temp_dir . DIRECTORY_SEPARATOR . 'features' . DIRECTORY_SEPARATOR . 'db-report.feature',
+			"Feature: DB Report\n\n  @require-mysql-8.0.19\n  Scenario: Patch requirement\n    Given a step\n\n  @require-mysql-8.4\n  Scenario: Minor requirement\n    Given a step\n"
+		);
+
+		$result = $this->run_behat_tags_script_with_streams(
+			array(
+				'WP_CLI_TEST_DBTYPE'    => 'mysql',
+				'WP_CLI_TEST_DOCKER'    => 'force',
+				'WP_CLI_TEST_DOCKER_DB' => 'mysql:8.0',
+			)
+		);
+
+		$this->assertSame( 0, $result['exit_code'] );
+		$this->assertStringNotContainsString( '@require-mysql-8.0.19', $result['stdout'] );
+		$this->assertStringContainsString( '~@require-mysql-8.4', $result['stdout'] );
+		$this->assertStringContainsString( '@require-mysql-8.4, as the database is MySQL 8.0: ', $result['stderr'] );
+		$this->assertStringNotContainsString( '9999', $result['stderr'] );
+	}
+
 	public function test_behat_tags_os(): void {
 		$env_github_token = getenv( 'GITHUB_TOKEN' );
 		$db_type          = getenv( 'WP_CLI_TEST_DBTYPE' );
