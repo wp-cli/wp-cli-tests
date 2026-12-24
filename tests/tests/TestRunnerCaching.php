@@ -521,6 +521,71 @@ class TestRunnerCaching extends TestCase {
 		$this->assertSame( [ 'src/example.php' ], $main_only_files );
 	}
 
+	public function test_phpcs_feature_only_checkstyle_report_replaces_stale_file(): void {
+		$real_phpcs = dirname( __DIR__, 2 ) . '/vendor/bin/phpcs';
+		$this->assertFileExists( $real_phpcs );
+		symlink( $real_phpcs, $this->project_dir . '/vendor/bin/phpcs' );
+
+		// No root phpcs.xml* exists: only feature blocks are checked.
+		mkdir( $this->project_dir . '/features', 0777, true );
+		file_put_contents(
+			$this->project_dir . '/features/example.feature',
+			"Feature: Example\n"
+			. "  Scenario: One block\n"
+			. "    Given a first.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$first=1;\n"
+			. "      \"\"\"\n"
+		);
+
+		$checkstyle_file = $this->temp_dir . '/feature-only-checkstyle.xml';
+
+		$first = $this->run_runner(
+			'run-phpcs-tests',
+			[ '-q', '--report=full', '--report-checkstyle=' . $checkstyle_file ]
+		);
+		$this->assertNotSame( 0, $first['exit_code'], $first['output'] );
+		$first_xml = simplexml_load_file( $checkstyle_file );
+		$this->assertInstanceOf( \SimpleXMLElement::class, $first_xml );
+		$this->assertCount( 1, $first_xml->file );
+		$this->assertSame( 'features/example.feature', (string) $first_xml->file[0]['name'] );
+		$first_count = count( $first_xml->file[0]->error );
+		$this->assertGreaterThan( 0, $first_count );
+
+		// Running a second time against the same destination must not duplicate previous findings.
+		$second = $this->run_runner(
+			'run-phpcs-tests',
+			[ '-q', '--report=full', '--report-checkstyle=' . $checkstyle_file ]
+		);
+		$this->assertNotSame( 0, $second['exit_code'], $second['output'] );
+		$second_xml = simplexml_load_file( $checkstyle_file );
+		$this->assertInstanceOf( \SimpleXMLElement::class, $second_xml );
+		$this->assertCount( 1, $second_xml->file );
+		$this->assertCount( $first_count, $second_xml->file[0]->error );
+
+		// Once violations are fixed, the destination must be replaced with an empty report.
+		file_put_contents(
+			$this->project_dir . '/features/example.feature',
+			"Feature: Example\n"
+			. "  Scenario: One block\n"
+			. "    Given a first.php file:\n"
+			. "      \"\"\"\n"
+			. "      <?php\n"
+			. "      \$first = 1;\n"
+			. "      \"\"\"\n"
+		);
+
+		$clean = $this->run_runner(
+			'run-phpcs-tests',
+			[ '-q', '--report=full', '--report-checkstyle=' . $checkstyle_file ]
+		);
+		$this->assertSame( 0, $clean['exit_code'], $clean['output'] );
+		$clean_xml = simplexml_load_file( $checkstyle_file );
+		$this->assertInstanceOf( \SimpleXMLElement::class, $clean_xml );
+		$this->assertCount( 0, $clean_xml->file );
+	}
+
 	public function test_phpstan_caches_feature_batches_separately_and_aggregates_parallel_runs(): void {
 		touch( $this->project_dir . '/phpstan-feature-files.neon.dist' );
 		mkdir( $this->project_dir . '/features' );

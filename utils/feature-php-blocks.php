@@ -107,23 +107,49 @@ function is_valid_target_dir( $target_dir, $source_dir ) {
 }
 
 /**
+ * Determine whether a step creates a file.
+ *
+ * Matches any `Given/When/Then/And/But/* a(n) <path> [cache ]file:` step so
+ * non-`.php` file steps (such as `session` or `extra-config`) can opt into
+ * PHPCS and PHPStan checks via a Gherkin `"""php` docstring media type without
+ * matching expectation steps like `Then STDOUT should contain:`.
+ *
+ * @param string $line Line preceding a docstring.
+ * @return bool Whether the line is a step creating a file.
+ */
+function is_file_step( $line ) {
+	return 1 === preg_match( '/^\s*(?:Given|When|Then|And|But|\*)\s+an?\s+[\w\/.-]+\s+(?:cache\s+)?file:\s*$/i', $line );
+}
+
+/**
  * Determine whether a step creates a PHP file.
  *
  * The docstring following such a step holds the contents of a PHP file, while
  * docstrings following other steps -- an expectation about the contents of a
  * file, for example -- are not necessarily PHP code and must not be touched.
  *
- * This is the only thing that makes a docstring a PHP block here. The analysis
- * in `phpstan-feature-files.php` also takes one that opens with `<?php`, which
- * it can afford because it only ever reads. Reformatting an expectation would
- * make it stop matching the file it is checked against, so a block that is
- * fixed in place has to be one whose contents are known to be a PHP file.
+ * This is the primary thing that makes a docstring a fixable PHP block here,
+ * alongside any file-creation step whose docstring explicitly carries the
+ * Gherkin `php` media type (`"""php` / `'''php`). The analysis in
+ * `phpstan-feature-files.php` also takes one that opens with `<?php` or uses
+ * `"""php` on any step, which it can afford because it only ever reads.
  *
  * @param string $line Line preceding a docstring.
  * @return bool Whether the line is a step creating a PHP file.
  */
 function is_php_file_step( $line ) {
 	return 1 === preg_match( '/^\s*(?:Given|When|Then|And|But|\*)\s+an?\s+[\w\/.-]+\.php\s+(?:cache\s+)?file:\s*$/i', $line );
+}
+
+/**
+ * Determine whether a docstring delimiter explicitly tags the block as PHP
+ * via the Gherkin docstring media type (e.g. `"""php` or `'''php`).
+ *
+ * @param string $line Opening docstring delimiter line.
+ * @return bool Whether the delimiter declares a `php` media type.
+ */
+function is_php_docstring_delimiter( $line ) {
+	return 1 === preg_match( '/^\s*(?:"""|\'\'\')\s*php\s*$/i', $line );
 }
 
 /**
@@ -198,14 +224,15 @@ function get_common_indent( array $lines ) {
  * Collect the PHP blocks contained in a single feature file.
  *
  * A docstring holds a PHP block when the step it belongs to creates a `.php`
- * file, and also when it opens with `<?php`, which covers PHP files that are
- * not named `*.php`, such as the `.maintenance` file of a WordPress install.
+ * file, when its opening delimiter carries the Gherkin `php` media type
+ * (`"""php` / `'''php`), or when it opens with `<?php`, which covers PHP files
+ * that are not named `*.php`, such as the `.maintenance` file of a WordPress
+ * install.
  *
- * Which of the two recognised a block is reported back rather than decided
- * here, as a tool writing a block back cannot afford the second rule: a
- * docstring stating an expectation about the contents of a file routinely
- * opens with `<?php`, and reformatting one would make it stop matching the
- * file it is checked against.
+ * `from_step` is true only when the step creates a `.php` file or creates a
+ * file with a `"""php` / `'''php` docstring delimiter: a tool writing a block
+ * back cannot afford to reformat an expectation docstring, which would make it
+ * stop matching the output or file it is checked against.
  *
  * @param string[] $lines Lines of the feature file.
  * @return array<int, array{start: int, end: int, lines: array<int, string>, from_step: bool, has_php_tag: bool}>|null Blocks, or null on an unterminated docstring.
@@ -214,6 +241,7 @@ function collect_blocks( array $lines ) {
 	$blocks          = [];
 	$in_docstring    = false;
 	$from_step       = false;
+	$has_php_media   = false;
 	$has_php_tag     = false;
 	$has_content     = false;
 	$start_line      = 0;
@@ -225,7 +253,9 @@ function collect_blocks( array $lines ) {
 		if ( 0 === strpos( $trimmed, '"""' ) || 0 === strpos( $trimmed, "'''" ) ) {
 			if ( ! $in_docstring ) {
 				$in_docstring    = true;
-				$from_step       = $index > 0 && is_php_file_step( $lines[ $index - 1 ] );
+				$prev_line       = $index > 0 ? $lines[ $index - 1 ] : '';
+				$has_php_media   = is_php_docstring_delimiter( $line );
+				$from_step       = is_php_file_step( $prev_line ) || ( $has_php_media && is_file_step( $prev_line ) );
 				$has_php_tag     = false;
 				$has_content     = false;
 				$docstring_lines = [];
@@ -233,7 +263,7 @@ function collect_blocks( array $lines ) {
 			} else {
 				$in_docstring = false;
 
-				if ( ( $from_step || $has_php_tag ) && ! empty( $docstring_lines ) ) {
+				if ( ( $from_step || $has_php_tag || $has_php_media ) && ! empty( $docstring_lines ) ) {
 					$blocks[] = [
 						'start'       => $start_line,
 						'end'         => $index,

@@ -168,46 +168,38 @@ release_cache_lock() {
 
 merge_checkstyle_report() {
 	TARGET_FILE="$1"
-	FEATURE_FILE="$2"
-	FEATURE_BASE_DIR="$3"
+	MAIN_FILE="$2"
+	FEATURE_FILE="$3"
+	FEATURE_BASE_DIR="$4"
 
 	php -r '
 		$target_file  = $argv[1];
-		$feature_file = $argv[2];
-		$feature_dir  = isset( $argv[3] ) ? rtrim( str_replace( "\\", "/", $argv[3] ), "/" ) : "";
+		$main_file    = $argv[2] ?? "";
+		$feature_file = $argv[3] ?? "";
+		$feature_dir  = isset( $argv[4] ) ? rtrim( str_replace( "\\", "/", $argv[4] ), "/" ) : "";
 
-		if ( ! is_file( $feature_file ) || 0 === filesize( $feature_file ) ) {
+		$has_main    = "" !== $main_file && is_file( $main_file ) && filesize( $main_file ) > 0;
+		$has_feature = "" !== $feature_file && is_file( $feature_file ) && filesize( $feature_file ) > 0;
+
+		if ( ! $has_main && ! $has_feature ) {
 			exit( 0 );
 		}
 
-		$use_errors  = libxml_use_internal_errors( true );
-		$feature_xml = simplexml_load_file( $feature_file, "SimpleXMLElement", LIBXML_NONET );
-		if ( false === $feature_xml ) {
-			libxml_clear_errors();
-			libxml_use_internal_errors( $use_errors );
-			exit( 1 );
-		}
+		$use_errors = libxml_use_internal_errors( true );
+		$version    = "";
+		$files      = [];
 
-		if ( 0 === count( $feature_xml->file ) && is_file( $target_file ) && filesize( $target_file ) > 0 ) {
-			libxml_clear_errors();
-			libxml_use_internal_errors( $use_errors );
-			exit( 0 );
-		}
-
-		$version = (string) ( $feature_xml["version"] ?? "" );
-		$files   = [];
-
-		if ( is_file( $target_file ) && filesize( $target_file ) > 0 ) {
-			$target_xml = simplexml_load_file( $target_file, "SimpleXMLElement", LIBXML_NONET );
-			if ( false === $target_xml ) {
+		if ( $has_main ) {
+			$main_xml = simplexml_load_file( $main_file, "SimpleXMLElement", LIBXML_NONET );
+			if ( false === $main_xml ) {
 				libxml_clear_errors();
 				libxml_use_internal_errors( $use_errors );
 				exit( 1 );
 			}
-			if ( "" !== (string) ( $target_xml["version"] ?? "" ) ) {
-				$version = (string) $target_xml["version"];
+			if ( "" !== (string) ( $main_xml["version"] ?? "" ) ) {
+				$version = (string) $main_xml["version"];
 			}
-			foreach ( $target_xml->file as $file_node ) {
+			foreach ( $main_xml->file as $file_node ) {
 				$name = (string) ( $file_node["name"] ?? "" );
 				if ( ! isset( $files[ $name ] ) ) {
 					$files[ $name ] = [];
@@ -225,33 +217,45 @@ merge_checkstyle_report() {
 			}
 		}
 
-		$feature_real = "" !== $feature_dir ? realpath( $feature_dir ) : false;
-		$feature_real = false !== $feature_real ? rtrim( str_replace( "\\", "/", $feature_real ), "/" ) : "";
-
-		foreach ( $feature_xml->file as $file_node ) {
-			$raw_name = str_replace( "\\", "/", (string) ( $file_node["name"] ?? "" ) );
-			if ( "" !== $feature_dir && 0 === strpos( $raw_name, $feature_dir . "/" ) ) {
-				$raw_name = substr( $raw_name, strlen( $feature_dir ) + 1 );
-			} elseif ( "" !== $feature_real && 0 === strpos( $raw_name, $feature_real . "/" ) ) {
-				$raw_name = substr( $raw_name, strlen( $feature_real ) + 1 );
+		if ( $has_feature ) {
+			$feature_xml = simplexml_load_file( $feature_file, "SimpleXMLElement", LIBXML_NONET );
+			if ( false === $feature_xml ) {
+				libxml_clear_errors();
+				libxml_use_internal_errors( $use_errors );
+				exit( 1 );
 			}
-			$rel_name = ltrim( $raw_name, "/" );
-			$rel_name = (string) preg_replace( "/\\.feature_L[0-9]+_E[0-9]+_(HASPHP|NOPHP)\\.php$/", ".feature", $rel_name );
-			$name     = "features/" . $rel_name;
-
-			if ( ! isset( $files[ $name ] ) ) {
-				$files[ $name ] = [];
+			if ( "" === $version && "" !== (string) ( $feature_xml["version"] ?? "" ) ) {
+				$version = (string) $feature_xml["version"];
 			}
 
-			foreach ( $file_node->error as $error_node ) {
-				$attrs      = [];
-				$node_attrs = $error_node->attributes();
-				if ( null !== $node_attrs ) {
-					foreach ( $node_attrs as $attr_name => $attr_value ) {
-						$attrs[ (string) $attr_name ] = (string) $attr_value;
-					}
+			$feature_real = "" !== $feature_dir ? realpath( $feature_dir ) : false;
+			$feature_real = false !== $feature_real ? rtrim( str_replace( "\\", "/", $feature_real ), "/" ) : "";
+
+			foreach ( $feature_xml->file as $file_node ) {
+				$raw_name = str_replace( "\\", "/", (string) ( $file_node["name"] ?? "" ) );
+				if ( "" !== $feature_dir && 0 === strpos( $raw_name, $feature_dir . "/" ) ) {
+					$raw_name = substr( $raw_name, strlen( $feature_dir ) + 1 );
+				} elseif ( "" !== $feature_real && 0 === strpos( $raw_name, $feature_real . "/" ) ) {
+					$raw_name = substr( $raw_name, strlen( $feature_real ) + 1 );
 				}
-				$files[ $name ][] = $attrs;
+				$rel_name = ltrim( $raw_name, "/" );
+				$rel_name = (string) preg_replace( "/\\.feature_L[0-9]+_E[0-9]+_(HASPHP|NOPHP)\\.php$/", ".feature", $rel_name );
+				$name     = "features/" . $rel_name;
+
+				if ( ! isset( $files[ $name ] ) ) {
+					$files[ $name ] = [];
+				}
+
+				foreach ( $file_node->error as $error_node ) {
+					$attrs      = [];
+					$node_attrs = $error_node->attributes();
+					if ( null !== $node_attrs ) {
+						foreach ( $node_attrs as $attr_name => $attr_value ) {
+							$attrs[ (string) $attr_name ] = (string) $attr_value;
+						}
+					}
+					$files[ $name ][] = $attrs;
+				}
 			}
 		}
 
@@ -299,16 +303,30 @@ merge_checkstyle_report() {
 		$writer->endElement();
 		$writer->endDocument();
 
-		if ( false === file_put_contents( $target_file, $writer->outputMemory() ) ) {
+		$xml_output = $writer->outputMemory();
+		$target_dir = dirname( $target_file );
+		$tmp_file   = tempnam( "" !== $target_dir ? $target_dir : ".", ".phpcs-checkstyle-" );
+		if ( false === $tmp_file ) {
+			exit( 1 );
+		}
+		if ( false === file_put_contents( $tmp_file, $xml_output ) ) {
+			@unlink( $tmp_file );
+			exit( 1 );
+		}
+		$current_umask = umask();
+		@chmod( $tmp_file, 0666 & ~$current_umask );
+		if ( ! @rename( $tmp_file, $target_file ) ) {
+			@unlink( $tmp_file );
 			exit( 1 );
 		}
 		exit( 0 );
-	' -- "$TARGET_FILE" "$FEATURE_FILE" "$FEATURE_BASE_DIR"
+	' -- "$TARGET_FILE" "$MAIN_FILE" "$FEATURE_FILE" "$FEATURE_BASE_DIR"
 }
 
 OWNED_LOCK_DIR=""
 EPHEMERAL_FEATURE_DIR=""
 PHPCS_OUTPUT=""
+MAIN_CHECKSTYLE_OUTPUT=""
 FEATURE_CHECKSTYLE_OUTPUT=""
 cleanup() {
 	if [ -n "$EPHEMERAL_FEATURE_DIR" ]; then
@@ -318,6 +336,10 @@ cleanup() {
 	if [ -n "$PHPCS_OUTPUT" ]; then
 		rm -f "$PHPCS_OUTPUT"
 		PHPCS_OUTPUT=""
+	fi
+	if [ -n "$MAIN_CHECKSTYLE_OUTPUT" ]; then
+		rm -f "$MAIN_CHECKSTYLE_OUTPUT"
+		MAIN_CHECKSTYLE_OUTPUT=""
 	fi
 	if [ -n "$FEATURE_CHECKSTYLE_OUTPUT" ]; then
 		rm -f "$FEATURE_CHECKSTYLE_OUTPUT"
@@ -464,6 +486,29 @@ if [ "$NEED_STEP1_CACHE" -eq 1 ] || [ "$NEED_STEP2_CACHE" -eq 1 ]; then
 	fi
 fi
 
+# Resolve the root of wp-cli-tests before step 1 so we know up front whether
+# feature-block checks will run and combine Checkstyle output atomically.
+# Composer installs this script as a symlink in the vendor binary directory, so
+# it has to be resolved before the root of this package can be derived from it.
+SOURCE="$0"
+while [ -h "$SOURCE" ]
+do
+	SOURCE_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+	SOURCE="$(readlink "$SOURCE")"
+	# A relative symlink is resolved against the directory holding the symlink.
+	case "$SOURCE" in
+		/*) ;;
+		*) SOURCE="$SOURCE_DIR/$SOURCE" ;;
+	esac
+done
+DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+
+RUN_FEATURE_BLOCKS=0
+if [ "$CHECK_BLOCKS" -eq 1 ] && [ -d "features" ] \
+	&& [ -f "$DIR/utils/extract-feature-php.php" ]; then
+	RUN_FEATURE_BLOCKS=1
+fi
+
 # 1. Run standard PHP code style check if a configuration file exists.
 if [ "$HAS_PHPCS_CONFIG" -eq 1 ]
 then
@@ -487,6 +532,32 @@ then
 		esac
 	fi
 
+	# When feature-block checks will also run and a Checkstyle report was
+	# requested, write step 1's Checkstyle report to a per-invocation temp file
+	# so the final destination is only populated once, atomically, from this
+	# invocation's own outputs.
+	if [ "$RUN_FEATURE_BLOCKS" -eq 1 ] && [ -n "$CHECKSTYLE_REPORT_FILE" ]; then
+		MAIN_CHECKSTYLE_OUTPUT=$(mktemp 2>/dev/null || mktemp -t 'main_phpcs_checkstyle')
+		REWRITE_STOP=0
+		REWRITE_COUNT=$#
+		while [ "$REWRITE_COUNT" -gt 0 ]; do
+			CUR_ARG="$1"
+			shift
+			if [ "$REWRITE_STOP" -eq 0 ]; then
+				case "$CUR_ARG" in
+					--)
+						REWRITE_STOP=1
+						;;
+					--report-checkstyle=*)
+						CUR_ARG="--report-checkstyle=$MAIN_CHECKSTYLE_OUTPUT"
+						;;
+				esac
+			fi
+			set -- "$@" "$CUR_ARG"
+			REWRITE_COUNT=$((REWRITE_COUNT - 1))
+		done
+	fi
+
 	if [ "$NO_CACHE" -eq 1 ] && [ "$USER_CACHE_ARG" -eq 0 ]; then
 		# shellcheck disable=SC2086 # Intentional word splitting of the optional arguments.
 		vendor/bin/phpcs $EXTRA_ARGS --no-cache "$@" || EXIT_CODE=$?
@@ -500,21 +571,6 @@ then
 fi
 
 # 2. Run PHPCS over the PHP blocks in .feature files.
-# Composer installs this script as a symlink in the vendor binary directory, so
-# it has to be resolved before the root of this package can be derived from it.
-SOURCE="$0"
-while [ -h "$SOURCE" ]
-do
-	SOURCE_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
-	SOURCE="$(readlink "$SOURCE")"
-	# A relative symlink is resolved against the directory holding the symlink.
-	case "$SOURCE" in
-		/*) ;;
-		*) SOURCE="$SOURCE_DIR/$SOURCE" ;;
-	esac
-done
-DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
-
 # A ruleset of the same purpose in the package root replaces the defaults
 # wholesale. Both scripts use the same ruleset otherwise, so that the check and
 # the fixer cannot disagree over which sniff applies to a block.
@@ -533,8 +589,7 @@ then
 	FEATURE_STANDARD="WP_CLI_CS_Feature_Files"
 fi
 
-if [ "$CHECK_BLOCKS" -eq 1 ] && [ -d "features" ] \
-	&& [ -f "$DIR/utils/extract-feature-php.php" ]
+if [ "$RUN_FEATURE_BLOCKS" -eq 1 ]
 then
 	PHPCS_OUTPUT=$(mktemp 2>/dev/null || mktemp -t 'feature_phpcs_output')
 	FEATURE_CACHE_FILE=""
@@ -586,17 +641,19 @@ then
 				-e 's|^FILE: |FILE: features/|' \
 				-e 's/\.feature_L[0-9]+_E[0-9]+_(HASPHP|NOPHP)\.php/.feature/g' \
 				"$PHPCS_OUTPUT"
-
-			if [ -n "$CHECKSTYLE_REPORT_FILE" ] && [ -s "$FEATURE_CHECKSTYLE_OUTPUT" ]; then
-				if ! merge_checkstyle_report "$CHECKSTYLE_REPORT_FILE" "$FEATURE_CHECKSTYLE_OUTPUT" "$FEATURE_DIR"; then
-					if [ "$EXIT_CODE" -eq 0 ]; then
-						EXIT_CODE=1
-					fi
-				fi
-			fi
 		fi
 	else
 		EXIT_CODE=1
+	fi
+
+	if [ -n "$CHECKSTYLE_REPORT_FILE" ]; then
+		if [ -s "$MAIN_CHECKSTYLE_OUTPUT" ] || [ -s "$FEATURE_CHECKSTYLE_OUTPUT" ]; then
+			if ! merge_checkstyle_report "$CHECKSTYLE_REPORT_FILE" "$MAIN_CHECKSTYLE_OUTPUT" "$FEATURE_CHECKSTYLE_OUTPUT" "$FEATURE_DIR"; then
+				if [ "$EXIT_CODE" -eq 0 ]; then
+					EXIT_CODE=1
+				fi
+			fi
+		fi
 	fi
 fi
 

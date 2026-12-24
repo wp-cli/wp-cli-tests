@@ -306,7 +306,7 @@ class TestBehatTags extends TestCase {
 		putenv( false === $env_features_folder ? 'BEHAT_FEATURES_FOLDER' : "BEHAT_FEATURES_FOLDER=$env_features_folder" );
 
 		$db_version         = get_db_version();
-		$minimum_db_version = $db_version . '.1';
+		$minimum_db_version = expand_docker_series_version( $db_version ) . '.1';
 
 		$contents  = '';
 		$expecteds = array();
