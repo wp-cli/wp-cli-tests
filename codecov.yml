@@ -21,3 +21,8 @@ codecov:
 
 comment:
   after_n_builds: 2
+
+# The tests copy these templates into their run directory and execute the copies,
+# so the original files would always be reported as uncovered.
+ignore:
+  - "src/Context/templates"
