@@ -22,9 +22,11 @@ trait WP_CLI_Tests_Mock_Requests_Trait {
 					$body     = '';
 					$body_pos = strpos( $response, "\r\n\r\n" );
 					if ( false !== $body_pos ) {
-						$body = substr( $response, $body_pos + 4 );
+						$body     = substr( $response, $body_pos + 4 );
+						$response = substr( $response, 0, $body_pos );
 					}
 					file_put_contents( $options['filename'], $body );
+					$response = rtrim( $response, "\r\n" );
 				}
 				return $response;
 			}
