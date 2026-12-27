@@ -2,8 +2,8 @@
 
 namespace WP_CLI\Tests\Tests;
 
+use Closure;
 use PHPUnit\Framework\Attributes\DataProvider;
-use ReflectionMethod;
 use RuntimeException;
 use WP_CLI\Tests\Context\FeatureContext;
 use WP_CLI\Tests\TestCase;
@@ -92,11 +92,18 @@ PHP
 	}
 
 	private function download( string $codes ): void {
-		$method = new ReflectionMethod( FeatureContext::class, 'download_file' );
-		if ( PHP_VERSION_ID < 80100 ) {
-			$method->setAccessible( true );
-		}
-		$method->invoke( null, "{$this->url}/{$codes}", $this->dir . '/file.txt', 0 );
+		$url  = "{$this->url}/{$codes}";
+		$path = $this->dir . '/file.txt';
+
+		// The method is private, so call it from within the scope of the class.
+		$download = Closure::bind(
+			static function () use ( $url, $path ): void {
+				FeatureContext::download_file( $url, $path, 0 );
+			},
+			null,
+			FeatureContext::class
+		);
+		$download();
 	}
 
 	public function test_temporary_errors_are_retried(): void {
