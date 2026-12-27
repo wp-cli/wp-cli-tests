@@ -120,6 +120,39 @@ Feature: HTTP request mocking
       | version | update_type | package_url |
       | 999.9.9 | major       | https://downloads.wordpress.org/release/wordpress-999.9.9.zip |
 
+  Scenario: Mocked HTTP requests in WordPress have the same header format as real ones
+    Given a WP install
+    And that HTTP requests to https://example.com/image.png will respond with:
+      """
+      HTTP/1.1 200 OK
+      Content-Type: image/png
+      X-Multiple: one
+      X-Multiple: two
+
+      Mocked file contents
+      """
+    And a headers.php file:
+      """
+      <?php
+      $response = wp_remote_get( 'https://example.com/image.png' );
+      foreach ( [ 'content-type', 'Content-Type', 'x-multiple' ] as $header ) {
+          WP_CLI::line( (string) wp_json_encode( wp_remote_retrieve_header( $response, $header ), JSON_UNESCAPED_SLASHES ) );
+      }
+
+      require_once ABSPATH . 'wp-admin/includes/file.php';
+      $file = download_url( 'https://example.com/image.png' );
+      WP_CLI::line( is_wp_error( $file ) ? $file->get_error_message() : (string) file_get_contents( $file ) );
+      """
+
+    When I run `wp eval-file headers.php`
+    Then STDOUT should be:
+      """
+      "image/png"
+      "image/png"
+      ["one","two"]
+      Mocked file contents
+      """
+
   Scenario: Mock HTTP request with filename option writes to disk
     Given an empty directory
     And that HTTP requests to https://example.com/mocked-file.txt will respond with:
