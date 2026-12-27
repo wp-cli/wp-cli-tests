@@ -576,9 +576,44 @@ trait GivenStepDefinitions {
 				continue;
 			}
 
-			$response = Utils\http_request( 'GET', $row['url'], null, [], [ 'filename' => $path ] );
-			if ( 200 !== $response->status_code ) {
-				throw new RuntimeException( "Could not download file (HTTP code {$response->status_code})" );
+			self::download_file( $row['url'], $path );
+		}
+	}
+
+	/**
+	 * Download a file, trying again if the server is temporarily unavailable.
+	 *
+	 * `Utils\http_request()` only retries failed connections, not error responses.
+	 *
+	 * @param string $url         URL to download.
+	 * @param string $path        Path to save the file to. Only created if the download succeeds.
+	 * @param int    $retry_delay Seconds to wait before the first retry. Doubles with each retry.
+	 */
+	private static function download_file( string $url, string $path, int $retry_delay = 2 ): void {
+		$max_attempts = 5;
+		$temp_path    = $path . uniqid( '.', true );
+
+		try {
+			for ( $attempt = 1; $attempt <= $max_attempts; $attempt++ ) {
+				$status_code = (int) Utils\http_request( 'GET', $url, null, [], [ 'filename' => $temp_path ] )->status_code;
+
+				if ( 200 === $status_code ) {
+					if ( ! rename( $temp_path, $path ) ) {
+						throw new RuntimeException( "Could not save {$url} to {$path}" );
+					}
+					return;
+				}
+
+				if ( ! in_array( $status_code, [ 429, 500, 502, 503, 504 ], true ) || $attempt === $max_attempts ) {
+					throw new RuntimeException( "Could not download {$url} (HTTP code {$status_code})" );
+				}
+
+				sleep( $retry_delay );
+				$retry_delay *= 2;
+			}
+		} finally {
+			if ( file_exists( $temp_path ) ) {
+				unlink( $temp_path );
 			}
 		}
 	}
