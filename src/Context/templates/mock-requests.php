@@ -121,7 +121,7 @@ WP_CLI::add_wp_hook(
 				}
 
 				return array(
-					'headers'  => $response->headers->getAll(),
+					'headers'  => ( new WP_HTTP_Requests_Response( $response ) )->get_headers(),
 					'body'     => $response->body,
 					'response' => array(
 						'code'    => $response->status_code,
